@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Night Drive</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,Helvetica,Arial,sans-serif}
+  #stage{position:absolute;left:0;top:0;transform-origin:0 0}
+  #scene{position:absolute;left:0;top:0;overflow:hidden;background:#04060c}
+  #bg,#fg{position:absolute;left:0;top:0;display:block}
+  .layer{position:absolute;left:0;top:0;will-change:transform;transform-origin:0 0}
+  .part{position:absolute;left:0;top:0;transform-origin:0 0}
+  .part svg{display:block;position:absolute;left:0;top:0}
+  #refl{filter:blur(2px);
+    -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,0) 30%,rgba(0,0,0,.12) 60%,rgba(0,0,0,.4) 85%,rgba(0,0,0,.6) 100%);
+    mask-image:linear-gradient(to bottom,rgba(0,0,0,0) 30%,rgba(0,0,0,.12) 60%,rgba(0,0,0,.4) 85%,rgba(0,0,0,.6) 100%)}
+  #overlay{position:absolute;left:0;top:0;pointer-events:none}
+  #hud{position:fixed;left:10px;top:10px;color:#9fb3c8;font:12px/1.5 Menlo,monospace;background:rgba(0,0,0,.55);padding:8px 10px;border-radius:6px;pointer-events:none;white-space:pre}
+</style>
+</head>
+<body>
+<div id="stage"><div id="scene"></div></div>
+<script>
+/* =====================================================================
+   Noční průjezd přes dva monitory.  Jedna scéna, dva výřezy.
+   Souřadnice scény = sjednocení obou displejů v px (y roste dolů),
+   levý horní roh = levý horní roh portrétového monitoru.
+   Upravitelné parametry: CONFIG níže nebo URL ?len=1300&speed=480&ground=1420&pause=5&color=white&fps=30
+   ===================================================================== */
+const CONFIG = {
+  scene: { w: 4520, h: 1920 },
+  monitors: {
+    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrét' },
+    R: { x: 1080, y: 263, w: 3440, h: 1440, label: 'ultrawide' },
+  },
+  car: {
+    lengthPx: 1300,   // délka auta v px scény
+    speed:    480,    // rychlost px/s (celý průjezd ≈ 14 s)
+    groundY:  1420,   // y linie dotyku kol ve scéně (posun celé silnice = posuň i horizont níže v BG)
+    pauseSec: 5,      // pauza mezi průjezdy
+    color:    'white',// 'white' | 'black'
+    bob:      1.2,    // jemné houpání karoserie v px
+  },
+  road: { horizonY: 1150, farEdge: 1200, nearEdge: 1600 }, // vše ve scénových px
+  fps: 30,
+  seed: 7,
+};
+
+/* ---------- URL parametry ---------- */
+const q = new URLSearchParams(location.search);
+const num = (k, d) => (q.has(k) && !isNaN(parseFloat(q.get(k)))) ? parseFloat(q.get(k)) : d;
+CONFIG.car.lengthPx = num('len', CONFIG.car.lengthPx);
+CONFIG.car.speed    = num('speed', CONFIG.car.speed);
+CONFIG.car.groundY  = num('ground', CONFIG.car.groundY);
+CONFIG.car.pauseSec = num('pause', CONFIG.car.pauseSec);
+CONFIG.car.bob      = num('bob', CONFIG.car.bob);
+CONFIG.fps          = num('fps', CONFIG.fps);
+if (q.get('color')) CONFIG.car.color = q.get('color');
+if (q.has('sw') && q.has('sh')) { CONFIG.scene.w = num('sw', CONFIG.scene.w); CONFIG.scene.h = num('sh', CONFIG.scene.h); }
+const VIEW = q.get('view') || 'scene';   // scene | L | R | crop | full
+const FREEZE = q.has('freeze') || q.has('t');
+
+const W = CONFIG.scene.w, H = CONFIG.scene.h;
+const S = CONFIG.car.lengthPx / 992;     // měřítko: lokální jednotky auta -> px (auto je 992 jednotek dlouhé)
+const GY = CONFIG.car.groundY;
+
+/* ---------- deterministický RNG (stejné pozadí v obou oknech) ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const rnd = mulberry32(CONFIG.seed);
+const R = (a,b)=>a+rnd()*(b-a);
+
+/* =====================================================================
+   POZADÍ (statické SVG)
+   ===================================================================== */
+function buildBackground(){
+  const hz = CONFIG.road.horizonY, fe = CONFIG.road.farEdge, ne = CONFIG.road.nearEdge;
+  let s = `<svg id="bg" xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`;
+  s += `<defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#02040a"/><stop offset=".45" stop-color="#060a15"/>
+      <stop offset=".78" stop-color="#0c1222"/><stop offset="1" stop-color="#1c1a2e"/></linearGradient>
+    <radialGradient id="cityglow" cx=".5" cy="1" r=".6"><stop offset="0" stop-color="#ff9a5a" stop-opacity=".22"/><stop offset=".5" stop-color="#ff7a4a" stop-opacity=".07"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+    <radialGradient id="blueglow" cx=".5" cy="1" r=".6"><stop offset="0" stop-color="#6d8cff" stop-opacity=".16"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+    <linearGradient id="road" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d2027"/><stop offset=".5" stop-color="#15171d"/><stop offset="1" stop-color="#0e1014"/></linearGradient>
+    <linearGradient id="walk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0b0d13"/><stop offset="1" stop-color="#05060a"/></linearGradient>
+    <radialGradient id="pool"><stop offset="0" stop-color="#ffc07a" stop-opacity=".32"/><stop offset=".55" stop-color="#ffb060" stop-opacity=".08"/><stop offset="1" stop-color="#ffb060" stop-opacity="0"/></radialGradient>
+    <linearGradient id="cone" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd9a0" stop-opacity=".09"/><stop offset="1" stop-color="#ffd9a0" stop-opacity="0"/></linearGradient>
+    <linearGradient id="streak" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffc884" stop-opacity=".22"/><stop offset="1" stop-color="#ffc884" stop-opacity="0"/></linearGradient>
+    <radialGradient id="moon"><stop offset="0" stop-color="#fff7e6"/><stop offset=".85" stop-color="#e9e2cf"/><stop offset="1" stop-color="#d9d2bf"/></radialGradient>
+    <radialGradient id="moonglow"><stop offset="0" stop-color="#fff2d0" stop-opacity=".22"/><stop offset=".4" stop-color="#fff2d0" stop-opacity=".06"/><stop offset="1" stop-color="#fff2d0" stop-opacity="0"/></radialGradient>
+    <linearGradient id="haze" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8a9ac8" stop-opacity="0"/><stop offset="1" stop-color="#8a9ac8" stop-opacity=".09"/></linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+  </defs>`;
+  // obloha
+  s += `<rect x="0" y="0" width="${W}" height="${hz}" fill="url(#sky)"/>`;
+  // hvězdy
+  for (let i=0;i<170;i++){ const x=R(0,W), y=R(0,hz*0.8), r=R(0.6,1.7), o=R(0.25,0.85); s+=`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(2)}" fill="#dfe8ff" opacity="${o.toFixed(2)}"/>`; }
+  // měsíc na portrétovém monitoru (horní část)
+  s += `<circle cx="640" cy="360" r="260" fill="url(#moonglow)"/><circle cx="640" cy="360" r="62" fill="url(#moon)"/>
+        <circle cx="618" cy="340" r="9" fill="#d3ccb9" opacity=".5"/><circle cx="662" cy="378" r="13" fill="#d3ccb9" opacity=".45"/><circle cx="640" cy="392" r="6" fill="#d3ccb9" opacity=".4"/>`;
+  // záře města u horizontu
+  s += `<ellipse cx="2500" cy="${hz}" rx="2600" ry="420" fill="url(#cityglow)"/><ellipse cx="600" cy="${hz}" rx="1200" ry="300" fill="url(#blueglow)"/>`;
+  // opar nad silnicí
+  s += `<rect x="0" y="${hz-160}" width="${W}" height="160" fill="url(#haze)"/>`;
+  // panorama – dvě vrstvy budov
+  const layers = [ {col:'#0e1324', hmin:120, hmax:520, wmin:70, wmax:240, win:0.55, wcol:['#f6cf8a','#ffe6b0','#cfe1ff']},
+                   {col:'#070a12', hmin:60,  hmax:330, wmin:90, wmax:300, win:0.35, wcol:['#f2c47a','#ffd9a0']} ];
+  layers.forEach((L,li)=>{
+    let x = -R(0,120);
+    while (x < W+50){
+      const bw=R(L.wmin,L.wmax), bh=R(L.hmin,L.hmax), top=hz-bh;
+      s += `<rect x="${x.toFixed(0)}" y="${top.toFixed(0)}" width="${bw.toFixed(0)}" height="${(bh+2).toFixed(0)}" fill="${L.col}"/>`;
+      if (rnd()<0.18 && li===0) s += `<rect x="${(x+bw*0.3).toFixed(0)}" y="${(top-R(20,90)).toFixed(0)}" width="${(bw*0.4).toFixed(0)}" height="${100}" fill="${L.col}"/>`;
+      // okna
+      const cols=Math.max(1,Math.floor(bw/26)), rows=Math.max(1,Math.floor(bh/30));
+      for(let c=0;c<cols;c++)for(let r=0;r<rows;r++){ if(rnd()<L.win*0.35){ const wx=x+8+c*26, wy=top+10+r*30; if(wx+5<x+bw) s+=`<rect x="${wx.toFixed(0)}" y="${wy.toFixed(0)}" width="5" height="7" fill="${L.wcol[Math.floor(rnd()*L.wcol.length)]}" opacity="${R(0.15,0.6).toFixed(2)}"/>`; } }
+      if (li===0 && bh>420 && rnd()<0.6) s += `<circle cx="${(x+bw/2).toFixed(0)}" cy="${(top-4).toFixed(0)}" r="3" fill="#ff3b3b" opacity=".8"/>`;
+      x += bw + R(-6,30);
+    }
+  });
+  // chodník za silnicí + obrubník
+  s += `<rect x="0" y="${hz}" width="${W}" height="${fe-hz}" fill="#0a0c12"/><rect x="0" y="${fe-6}" width="${W}" height="6" fill="#22252d"/>`;
+  // silnice
+  s += `<rect x="0" y="${fe}" width="${W}" height="${ne-fe}" fill="url(#road)"/>`;
+  // svodidla vzadu
+  s += `<rect x="0" y="${fe-34}" width="${W}" height="8" fill="#2a2e38" opacity=".9"/>`;
+  for (let x=40;x<W;x+=180) s += `<rect x="${x}" y="${fe-34}" width="6" height="34" fill="#202430"/>`;
+  // pouliční lampy (stožár na zadním chodníku, rameno nad silnici)
+  const lamps=[400,1500,2600,3700];
+  lamps.forEach(x=>{
+    const top=fe-450, hx=x+95, hy=top+10;
+    s += `<polygon points="${hx},${hy+8} ${hx-330},${ne} ${hx+430},${ne}" fill="url(#cone)"/>`;
+    s += `<ellipse cx="${hx}" cy="${fe+170}" rx="420" ry="130" fill="url(#pool)"/>`;
+    s += `<rect x="${hx-14}" y="${fe}" width="28" height="${ne-fe}" fill="url(#streak)"/>`;
+    s += `<rect x="${x-5}" y="${top}" width="10" height="${fe-top}" fill="#0d0f14"/><path d="M${x},${top+6} Q${x+50},${top-6} ${hx},${hy}" stroke="#0d0f14" stroke-width="8" fill="none"/>`;
+    s += `<ellipse cx="${hx}" cy="${hy+4}" rx="26" ry="9" fill="#ffd8a0" filter="url(#soft)" opacity=".9"/><ellipse cx="${hx}" cy="${hy+3}" rx="18" ry="5" fill="#fff3dc"/>`;
+  });
+  // značení: zadní okrajová čára, středová přerušovaná, přední okrajová
+  s += `<rect x="0" y="${fe+14}" width="${W}" height="4" fill="#cfd3d8" opacity=".22"/>`;
+  s += `<line x1="0" y1="${GY+62}" x2="${W}" y2="${GY+62}" stroke="#d8dce2" stroke-width="6" opacity=".32" stroke-dasharray="110 90"/>`;
+  s += `<rect x="0" y="${ne-18}" width="${W}" height="4" fill="#cfd3d8" opacity=".18"/>`;
+  // přední chodník
+  s += `<rect x="0" y="${ne}" width="${W}" height="${H-ne}" fill="url(#walk)"/><rect x="0" y="${ne}" width="${W}" height="5" fill="#1a1d25"/>`;
+  s += `</svg>`;
+  return s;
+}
+
+/* =====================================================================
+   AUTO – sportovní kupé, boční pohled, jede doprava.
+   Lokální souřadnice: 0..992 na délku (0 = záď, 992 = příď), země y = 300.
+   ===================================================================== */
+const PAL = CONFIG.car.color === 'black'
+  ? { top:'#2f343c', belt:'#1a1e25', mid:'#0f1216', low:'#07090c', line:'#9fb4cf', lineA:.55, trimDark:'#050607' }
+  : { top:'#e9edf2', belt:'#c8ced6', mid:'#9ca3ad', low:'#5f646c', line:'#ffffff', lineA:.45, trimDark:'#0b0c0f' };
+
+const BODY_PATH = 'M 992,278 L 1002,256 L 1000,196 Q 999,166 984,158 L 982,140 Q 978,126 956,124 C 900,112 770,96 700,90 L 680,88 C 640,66 590,36 540,24 Q 490,8 430,8 C 360,10 300,50 236,92 L 150,100 L 62,102 L 46,98 L 42,116 L 36,156 Q 30,200 38,238 L 48,262 L 46,276 L 136,272 A 84,84 0 1 1 284,272 L 738,272 A 84,84 0 1 1 886,272 Z';
+const GLASS_PATH = 'M 668,88 C 632,70 590,44 548,32 Q 494,18 434,19 C 372,20 318,52 274,76 L 292,88 Z';
+const ROOF_PATH  = 'M 546,26 Q 490,8 430,8 C 380,9 340,28 306,50';
+const AX_R = 210, AX_F = 812, WHEEL_R = 68, RIM_R = 55;
+
+function bodySVG(){
+  // viewBox pokrývá i světelný kužel vpředu (do x=1700) a záři vzadu (od x=-500)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-500 -60 2200 400" width="${2200*S}" height="${400*S}">
+  <defs>
+    <linearGradient id="paint" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${PAL.top}"/><stop offset=".3" stop-color="${PAL.belt}"/><stop offset=".7" stop-color="${PAL.mid}"/><stop offset="1" stop-color="${PAL.low}"/></linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1b2636"/><stop offset=".45" stop-color="#0a0f17"/><stop offset=".6" stop-color="#18202c"/><stop offset="1" stop-color="#070a10"/></linearGradient>
+    <linearGradient id="beam" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#dbe8ff" stop-opacity=".28"/><stop offset=".35" stop-color="#dbe8ff" stop-opacity=".10"/><stop offset="1" stop-color="#dbe8ff" stop-opacity="0"/></linearGradient>
+    <radialGradient id="beampool"><stop offset="0" stop-color="#e6efff" stop-opacity=".30"/><stop offset="1" stop-color="#e6efff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="tailglow"><stop offset="0" stop-color="#ff3030" stop-opacity=".55"/><stop offset=".4" stop-color="#ff2020" stop-opacity=".18"/><stop offset="1" stop-color="#ff2020" stop-opacity="0"/></radialGradient>
+    <radialGradient id="tailpool"><stop offset="0" stop-color="#ff3a3a" stop-opacity=".28"/><stop offset="1" stop-color="#ff3a3a" stop-opacity="0"/></radialGradient>
+    <radialGradient id="headhalo"><stop offset="0" stop-color="#ffffff" stop-opacity="1"/><stop offset=".3" stop-color="#dce9ff" stop-opacity=".6"/><stop offset="1" stop-color="#dce9ff" stop-opacity="0"/></radialGradient>
+    <radialGradient id="shadow"><stop offset="0" stop-color="#000" stop-opacity=".75"/><stop offset=".7" stop-color="#000" stop-opacity=".35"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="3"/></filter>
+  </defs>
+  <!-- světla na vozovce a stín -->
+  <ellipse cx="500" cy="300" rx="560" ry="22" fill="url(#shadow)"/>
+  <polygon points="988,136 1700,70 1700,330 992,166" fill="url(#beam)"/>
+  <ellipse cx="1290" cy="300" rx="380" ry="26" fill="url(#beampool)"/>
+  <ellipse cx="-30" cy="128" rx="170" ry="70" fill="url(#tailglow)"/>
+  <ellipse cx="-40" cy="300" rx="220" ry="22" fill="url(#tailpool)"/>
+  <!-- vnitřek podběhů + brzdy (statické, kola se točí ve vlastní vrstvě) -->
+  <circle cx="${AX_R}" cy="232" r="84" fill="#040506"/><circle cx="${AX_F}" cy="232" r="84" fill="#040506"/>
+  <circle cx="${AX_R}" cy="232" r="40" fill="#2b2e33"/><circle cx="${AX_F}" cy="232" r="40" fill="#2b2e33"/>
+  <path d="M ${AX_R+22},204 a 36,36 0 0 1 20,38 l -10,2 a 26,26 0 0 0 -14,-31 z" fill="#e5892c"/>
+  <path d="M ${AX_F+22},204 a 36,36 0 0 1 20,38 l -10,2 a 26,26 0 0 0 -14,-31 z" fill="#e5892c"/>
+  <!-- karoserie -->
+  <path d="${BODY_PATH}" fill="url(#paint)"/>
+  <!-- prahy, spoiler, difuzor, splitter -->
+  <rect x="284" y="262" width="454" height="12" fill="${PAL.trimDark}"/>
+  <polygon points="886,268 1004,254 1002,280 940,282" fill="${PAL.trimDark}"/>
+  <polygon points="44,258 136,262 136,280 42,280" fill="${PAL.trimDark}"/>
+  <circle cx="60" cy="267" r="5" fill="#3a3d42" stroke="#9a9ea6" stroke-width="1.2"/><circle cx="76" cy="267" r="5" fill="#3a3d42" stroke="#9a9ea6" stroke-width="1.2"/>
+  <!-- linie karoserie -->
+  <path d="M 940,132 C 800,124 400,118 60,116" stroke="${PAL.line}" stroke-opacity="${PAL.lineA}" stroke-width="2" fill="none"/>
+  <path d="M 880,222 L 140,226" stroke="${PAL.line}" stroke-opacity="${PAL.lineA*0.35}" stroke-width="1.5" fill="none"/>
+  <path d="M 655,92 L 648,266" stroke="#000" stroke-opacity=".35" stroke-width="1.5"/><path d="M 360,92 L 354,264" stroke="#000" stroke-opacity=".35" stroke-width="1.5"/>
+  <path d="M ${AX_R-82},268 A 90,90 0 1 1 ${AX_R+82},268 M ${AX_F-82},268 A 90,90 0 1 1 ${AX_F+82},268" stroke="${PAL.line}" stroke-opacity="${PAL.lineA*0.5}" stroke-width="3" fill="none"/>
+  <path d="M 900,118 C 860,108 800,104 760,104" stroke="${PAL.line}" stroke-opacity="${PAL.lineA*0.6}" stroke-width="2" fill="none"/>
+  <rect x="450" y="110" width="40" height="8" rx="4" fill="${PAL.mid}" stroke="#000" stroke-opacity=".3"/>
+  <!-- boční žábra -->
+  <polygon points="724,146 762,144 760,158 722,160" fill="#0a0b0d"/><line x1="727" y1="152" x2="758" y2="151" stroke="#b7bec8" stroke-width="1.5"/>
+  <!-- prosklení, B sloupek, karbonová střecha -->
+  <path d="${GLASS_PATH}" fill="url(#glass)"/>
+  <path d="M 552,36 Q 494,22 436,21" stroke="#c9d6ea" stroke-opacity=".35" stroke-width="2" fill="none"/>
+  <polygon points="364,22 376,21 374,88 358,88" fill="#0a0b0d"/>
+  <path d="${ROOF_PATH}" stroke="#0a0b0c" stroke-width="7" fill="none" stroke-linecap="round"/>
+  <!-- zrcátko -->
+  <path d="M 646,66 Q 640,54 662,52 L 690,54 Q 698,58 696,70 L 686,84 Q 662,88 650,80 Z" fill="#0c0d10"/><path d="M 662,54 L 688,56" stroke="#8b939f" stroke-width="1.5"/>
+  <!-- maska chladiče (hrana) -->
+  <path d="M 983,140 L 981,158 L 996,166 L 998,150 Z" fill="#0a0b0d"/>
+  <!-- světlomet + DRL -->
+  <polygon points="986,156 980,128 958,124 896,124 880,134 888,158" fill="#10161f"/>
+  <path d="M 974,150 Q 936,154 896,152" stroke="#bcd4ff" stroke-width="10" stroke-opacity=".35" fill="none" filter="url(#glow)"/>
+  <path d="M 974,150 Q 936,154 896,152" stroke="#eef5ff" stroke-width="3.5" fill="none" stroke-linecap="round"/>
+  <path d="M 966,138 Q 940,141 906,140" stroke="#dfe9ff" stroke-width="2" stroke-opacity=".8" fill="none" stroke-linecap="round"/>
+  <circle cx="972" cy="142" r="18" fill="url(#headhalo)"/>
+  <!-- zadní světlo (L tvar) -->
+  <polygon points="44,108 82,108 122,112 120,142 52,140 40,134" fill="#3a0508"/>
+  <path d="M 50,124 L 114,127" stroke="#ff3b3b" stroke-width="12" stroke-opacity=".45" fill="none" filter="url(#glow)"/>
+  <path d="M 50,124 L 114,127 M 48,112 L 50,134" stroke="#ff2d2d" stroke-width="4" fill="none" stroke-linecap="round"/>
+</svg>`;
+}
+function wheelSVG(){
+  let spokes='';
+  for(let k=0;k<5;k++){ const a=k*72; spokes += `<g transform="rotate(${a})"><polygon points="-4,-10 -11,-52 -4,-53 2,-10" fill="#3b4048" stroke="#6b727c" stroke-width=".8"/><polygon points="4,-10 11,-52 4,-53 -2,-10" fill="#2c3037" stroke="#6b727c" stroke-width=".8"/></g>`; }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-70 -70 140 140" width="${140*S}" height="${140*S}">
+    <circle r="61.5" fill="none" stroke="#0a0b0d" stroke-width="13"/>
+    <circle r="55.5" fill="none" stroke="#1d2026" stroke-width="2"/>
+    <circle r="52" fill="none" stroke="#2a2e35" stroke-width="5"/>
+    ${spokes}
+    <circle r="11" fill="#1a1d22" stroke="#5d646e" stroke-width="1"/><circle r="4" fill="#3d6fb8"/>
+  </svg>`;
+}
+
+/* =====================================================================
+   SESTAVENÍ DOM
+   ===================================================================== */
+const stage = document.getElementById('stage');
+const scene = document.getElementById('scene');
+scene.style.width = W+'px'; scene.style.height = H+'px';
+scene.insertAdjacentHTML('beforeend', buildBackground());
+
+function carGroup(id){
+  const bodyTop = -360*S, bodyLeft = -500*S;       // pozice body svg vůči bodu (carX, GY)
+  return `<div id="${id}" class="layer">
+    <div class="part body" style="left:${bodyLeft}px;top:${bodyTop}px">${bodySVG()}</div>
+    <div class="part wheel" id="${id}-wr" style="left:${(AX_R-70)*S}px;top:${(-WHEEL_R-70+ -0)*S - 0}px">${wheelSVG()}</div>
+    <div class="part wheel" id="${id}-wf" style="left:${(AX_F-70)*S}px;top:${(-WHEEL_R-70)*S}px">${wheelSVG()}</div>
+  </div>`;
+}
+scene.insertAdjacentHTML('beforeend', carGroup('refl'));
+scene.insertAdjacentHTML('beforeend', carGroup('car'));
+const carEl = document.getElementById('car'), reflEl = document.getElementById('refl');
+const wheels = [document.getElementById('car-wr'), document.getElementById('car-wf')];
+wheels.forEach(w=>{ w.style.transformOrigin = `${70*S}px ${70*S}px`; });
+// kola v odrazu se netočí (statické)
+
+/* ---------- pohyb ---------- */
+const EPOCH = Date.UTC(2026,0,1);
+const startX = -1700*S - 20;                 // ani kužel světel ještě není vidět
+const endX   = W + 500*S + 20;               // ani záře zadních světel už není vidět
+const travel = (endX - startX) / CONFIG.car.speed;
+const cycle  = travel + CONFIG.car.pauseSec;
+function phaseAt(t){ return ((t % cycle) + cycle) % cycle; }
+function carXAt(t){ const p = phaseAt(t); return p < travel ? startX + CONFIG.car.speed * p : null; }
+
+let lastX = null;
+function draw(t){
+  const x = carXAt(t);
+  if (x === null){ if (lastX !== null){ carEl.style.display='none'; reflEl.style.display='none'; lastX=null; } return; }
+  if (lastX === null){ carEl.style.display=''; reflEl.style.display=''; }
+  lastX = x;
+  const bob = Math.sin(t*9.3)*CONFIG.car.bob + Math.sin(t*23.1)*CONFIG.car.bob*0.3;
+  const ang = (x / (WHEEL_R*S)) * 180/Math.PI;    // úhel kola ve stupních (valení bez prokluzu)
+  carEl.style.transform  = `translate3d(${x}px, ${GY + bob}px, 0)`;
+  reflEl.style.transform = `translate3d(${x}px, ${GY + 2 - bob}px, 0) scale(1,-0.85)`;
+  wheels[0].style.transform = `rotate(${ang}deg)`;
+  wheels[1].style.transform = `rotate(${ang}deg)`;
+}
+
+/* ---------- pohledy ---------- */
+let hud = null;
+function setupView(){
+  const M = CONFIG.monitors;
+  if (VIEW === 'L' || VIEW === 'R' || VIEW === 'crop'){
+    const v = VIEW === 'crop' ? { x:num('vx',0), y:num('vy',0), w:num('vw',W), h:num('vh',H) } : M[VIEW];
+    document.body.style.width = v.w+'px'; document.body.style.height = v.h+'px';
+    stage.style.transform = `translate(${-v.x}px, ${-v.y}px)`;
+  } else if (VIEW === 'full'){
+    document.body.style.width = W+'px'; document.body.style.height = H+'px';
+  } else { // 'scene' – náhled celé scény s obrysy monitorů
+    const fit = ()=>{ const sc = Math.min(innerWidth/W, innerHeight/H); stage.style.transform = `translate(${(innerWidth-W*sc)/2}px, ${(innerHeight-H*sc)/2}px) scale(${sc})`; };
+    fit(); addEventListener('resize', fit);
+    let o = `<svg id="overlay" xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <defs><mask id="dead"><rect width="${W}" height="${H}" fill="#fff"/>${Object.values(M).map(m=>`<rect x="${m.x}" y="${m.y}" width="${m.w}" height="${m.h}" fill="#000"/>`).join('')}</mask></defs>
+      <rect width="${W}" height="${H}" fill="#000" opacity=".78" mask="url(#dead)"/>`;
+    Object.entries(M).forEach(([k,m])=>{ o += `<rect x="${m.x+1.5}" y="${m.y+1.5}" width="${m.w-3}" height="${m.h-3}" fill="none" stroke="#4fd1c5" stroke-width="3" stroke-dasharray="18 12"/><text x="${m.x+24}" y="${m.y+m.h-24}" fill="#4fd1c5" font-size="34" font-family="Menlo,monospace">${k}: ${m.label} ${m.w}×${m.h} @ (${m.x},${m.y})</text>`; });
+    o += `</svg>`;
+    stage.insertAdjacentHTML('beforeend', o);
+    hud = document.createElement('div'); hud.id='hud'; document.body.appendChild(hud);
+  }
+}
+setupView();
+
+/* ---------- smyčka ---------- */
+let frozenT = null;
+window.renderAt = function(t){ frozenT = t; draw(t); return carXAt(t); };
+window.CONFIG = CONFIG; window.cycleInfo = { travel, cycle, startX, endX };
+
+const frameMs = 1000 / CONFIG.fps;
+let lastFrame = 0, fpsCount=0, fpsT=performance.now(), fpsShown=0;
+function loop(now){
+  requestAnimationFrame(loop);
+  if (frozenT !== null) return;
+  if (now - lastFrame < frameMs - 1) return;
+  lastFrame = now;
+  const t = (Date.now() - EPOCH)/1000;
+  draw(t);
+  if (hud){ fpsCount++; if (now-fpsT>1000){ fpsShown=fpsCount; fpsCount=0; fpsT=now; }
+    const x = carXAt(t);
+    hud.textContent = `t=${phaseAt(t).toFixed(1)}s / cyklus ${cycle.toFixed(1)}s (jízda ${travel.toFixed(1)}s + pauza ${CONFIG.car.pauseSec}s)\ncarX=${x===null?'— (pauza)':x.toFixed(0)}  délka=${CONFIG.car.lengthPx}px  rychlost=${CONFIG.car.speed}px/s  země y=${GY}\nfps=${fpsShown}  barva=${CONFIG.car.color}  pohled=${VIEW}`; }
+}
+if (q.has('t')) { renderAt(num('t',0)); }
+else if (FREEZE) { frozenT = 0; draw(0); }
+else requestAnimationFrame(loop);
+</script>
+</body>
+</html>

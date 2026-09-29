@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Night Drift</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,Helvetica,Arial,sans-serif}
+  canvas{display:block;position:absolute;left:0;top:0}
+  #overlay{position:absolute;left:0;top:0;pointer-events:none;transform-origin:0 0}
+  #hud{position:fixed;left:10px;top:10px;color:#9fb3c8;font:12px/1.5 Menlo,monospace;background:rgba(0,0,0,.55);padding:8px 10px;border-radius:6px;pointer-events:none;white-space:pre}
+  #msg{position:fixed;right:10px;top:10px;color:#f6c76a;font:12px/1.5 Menlo,monospace;background:rgba(0,0,0,.6);padding:8px 10px;border-radius:6px;pointer-events:none;max-width:46vw;white-space:pre-wrap}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.js","three/addons/":"./vendor/addons/"}}</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+/* =====================================================================
+   Noční drift přes dva monitory (3D, Three.js).
+   Jedna kamera nad celou scénou (sjednocení displejů 4520×1920 px); každé okno
+   renderuje svůj výřez přes camera.setViewOffset. Póza auta je čistá funkce času
+   (deterministická trajektorie ze seedu), takže obě okna jsou vždy synchronní.
+   Parametry: CONFIG níže nebo URL ?speed=15&drift=9&maxdrift=40&width=44&pitch=27&model=models/car.glb&forward=-z&seed=11
+   ===================================================================== */
+const CONFIG = {
+  scene: { w: 4520, h: 1920 },
+  monitors: {
+    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrét' },
+    R: { x: 1080, y: 263, w: 3440, h: 1440, label: 'ultrawide' },
+  },
+  car: {
+    model:   'models/car.glb', // sem nahraj stažený model (glTF/GLB). Když chybí, použije se zástupné auto z kvádrů.
+    forward: '-z',             // kam míří příď modelu v jeho vlastních souřadnicích: +x | -x | +z | -z (stažený Sketchfab GLB = -z)
+    lengthM: 4.67,             // model se přeškáluje na tuto délku (sportovní kupé ≈ 4,67 m)
+    speed:   10,               // m/s podél trajektorie (10 = 36 km/h)
+    driftGain: 40,             // úhel driftu ve stupních na každé 1 g NAD mezí přilnavosti
+    gripG:   0.65,             // mez přilnavosti v g: pod ní auto jede čistě, nad ní driftuje (dlouhé oblouky = bez smyku)
+    maxDrift: 32,              // max úhel driftu ve stupních
+    trailSec: 14,              // délka stop pneumatik v sekundách
+    wheelRadius: 0.34,
+    placeholderColor: 0x3a86e0,
+  },
+  background: 'black',        // 'black' = jen černá plocha, auto a jeho světla | 'lot' = noční parkoviště s lampami
+  camera: { heightM: 12, pitchDeg: 32, fovDeg: 42 },    // výška kamery nad plochou, sklon dolů, svislý zorný úhel (nižší/užší = větší auto)
+  area: { zNear: 9, zFar: -34, xMax: 48, marginX: 200, marginY: 110 }, // kde smí ležet body trajektorie (m ve světě, px na obrazovce)
+  route: {                     // střídání režimů při generování trasy
+    cruise: { step: [14, 22], turn: [0, 28],   segments: [9, 18] }, // úseky 14–22 m, zatáčky do ±28° (pod mezí přilnavosti)
+    drift:  { step: [9, 12],  turn: [95, 140], segments: [1, 2] },  // ostré otočky 95–140° → smyk
+  },
+  waypoints: 32,   // náhodné body celkem (rozdělí se mezi finále; k nim se přidá návrat k bodu zastavení) – okruh ≈ 3 min se 4 finále
+  finale: {                    // několikrát za okruh: auto přijede ke kameře, zastaví čelem k divákovi, zabrzdí, 2× silně blikne dálkovými, rozjede se
+    enabled: true, count: 4,   // počet finále v jednom okruhu
+    px: { x: 2800, y: 1000 },  // bod zastavení (px scény v základním pohledu; 2800 = střed ultrawidu)
+    stopSec: 4.5, decelM: 12,
+    closeup: { dist: 6.5, height: 1.0, fov: 26, inSec: 3.5, outSec: 1.6 }, // kamera sjede k autu: vzdálenost před přídí (m), výška (m), zorný úhel, doba nájezdu/odjezdu kamery
+    screenFlash: 0,            // záblesk přes celou obrazovku (0 = vypnuto)
+  },
+  seed: 11,
+  fps: 30,
+};
+
+/* ---------- URL parametry ---------- */
+const q = new URLSearchParams(location.search);
+const num = (k, d) => (q.has(k) && !isNaN(parseFloat(q.get(k)))) ? parseFloat(q.get(k)) : d;
+CONFIG.car.speed = num('speed', CONFIG.car.speed); CONFIG.car.driftGain = num('drift', CONFIG.car.driftGain);
+CONFIG.car.maxDrift = num('maxdrift', CONFIG.car.maxDrift); CONFIG.camera.heightM = num('height', CONFIG.camera.heightM); CONFIG.camera.fovDeg = num('fov', CONFIG.camera.fovDeg);
+CONFIG.camera.pitchDeg = num('pitch', CONFIG.camera.pitchDeg); CONFIG.seed = num('seed', CONFIG.seed); CONFIG.fps = num('fps', CONFIG.fps);
+CONFIG.waypoints = num('waypoints', CONFIG.waypoints); CONFIG.car.gripG = num('grip', CONFIG.car.gripG); CONFIG.camera.pitchDeg = num('pitch', CONFIG.camera.pitchDeg);
+if (q.get('bg')) CONFIG.background = q.get('bg');
+if (q.has('finale')) { CONFIG.finale.enabled = q.get('finale') !== '0'; if (parseInt(q.get('finale')) > 1) CONFIG.finale.count = parseInt(q.get('finale')); }
+const BLACK = CONFIG.background !== 'lot';
+if (q.get('model')) CONFIG.car.model = q.get('model'); if (q.get('forward')) CONFIG.car.forward = q.get('forward');
+if (q.has('sw') && q.has('sh')) { CONFIG.scene.w = num('sw', CONFIG.scene.w); CONFIG.scene.h = num('sh', CONFIG.scene.h); }
+const VIEW = q.get('view') || 'scene';
+const W = CONFIG.scene.w, H = CONFIG.scene.h, DEG = Math.PI/180;
+
+/* ---------- deterministický RNG ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+
+/* =====================================================================
+   RENDERER + KAMERA
+   ===================================================================== */
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true });
+renderer.setPixelRatio(1);
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping; renderer.toneMappingExposure = 1.1;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(BLACK ? 0x000000 : 0x05070d);
+scene.fog = new THREE.FogExp2(BLACK ? 0x000000 : 0x070a14, BLACK ? 0.011 : 0.012);
+
+const camera = new THREE.PerspectiveCamera(CONFIG.camera.fovDeg, W/H, 0.5, 600);
+{
+  const p = CONFIG.camera.pitchDeg*DEG, h = CONFIG.camera.heightM;
+  camera.position.set(0, h, h/Math.tan(p));   // kamera míří na počátek (0,0,0)
+  camera.lookAt(0, 0, 0);
+  camera.updateMatrixWorld();
+}
+const _ray = new THREE.Raycaster(), _plane = new THREE.Plane(new THREE.Vector3(0,1,0), 0), _hit = new THREE.Vector3();
+function groundAt(px, py){ _ray.setFromCamera(new THREE.Vector2(px/W*2-1, 1-py/H*2), camera); return _ray.ray.intersectPlane(_plane, _hit) ? { x: _hit.x, z: _hit.z } : null; }
+// projekce světového bodu na zemi do px scény (plná kamera bez view offsetu)
+const _v = new THREE.Vector3();
+function toScene(x, z){ _v.set(x, 0, z).project(camera); return { x: (_v.x+1)/2*W, y: (1-_v.y)/2*H, inFront: _v.z < 1 }; }
+function inMonitors(px, margin){
+  return Object.values(CONFIG.monitors).some(m => px.x > m.x+margin && px.x < m.x+m.w-margin && px.y > m.y+margin && px.y < m.y+m.h-margin);
+}
+
+/* =====================================================================
+   PROSTŘEDÍ – asfaltová plocha, lampy, plot, mlha
+   ===================================================================== */
+function asphaltTexture(){
+  const c = document.createElement('canvas'); c.width = c.height = 2048; const g = c.getContext('2d');
+  g.fillStyle = '#1b1d22'; g.fillRect(0,0,2048,2048);
+  const r = mulberry32(99);
+  const img = g.getImageData(0,0,2048,2048), d = img.data;
+  for (let i=0;i<d.length;i+=4){ const n = (r()*26-13)|0; d[i]+=n; d[i+1]+=n; d[i+2]+=n+((r()*4)|0); }
+  g.putImageData(img,0,0);
+  // parkovací čáry (textura pokrývá 120 × 120 m)
+  g.strokeStyle = 'rgba(220,224,230,0.28)'; g.lineWidth = 4;
+  const pxm = 2048/120;
+  for (let row of [-22, 22]) { // dvě řady stání
+    const y = (60+row)*pxm;
+    for (let x=-54; x<=54; x+=2.6){ g.beginPath(); g.moveTo((60+x)*pxm, y-5*pxm); g.lineTo((60+x)*pxm, y+5*pxm); g.stroke(); }
+    g.beginPath(); g.moveTo((60-54)*pxm, y); g.lineTo((60+54)*pxm, y); g.stroke();
+  }
+  // opotřebené fleky
+  g.fillStyle = 'rgba(0,0,0,0.18)';
+  for (let i=0;i<60;i++){ g.beginPath(); g.ellipse(r()*2048, r()*2048, 40+r()*160, 20+r()*80, r()*3, 0, 6.29); g.fill(); }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = 8; return t;
+}
+{
+  const mat = BLACK ? new THREE.MeshStandardMaterial({ color: 0x07070a, roughness: 0.55, metalness: 0.1 })
+                    : (() => { const tex = asphaltTexture(); tex.repeat.set(4,4); return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.62, metalness: 0.08, color: 0xaeb4bf }); })();
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(480, 480), mat);
+  ground.rotation.x = -Math.PI/2; ground.receiveShadow = true; scene.add(ground);
+}
+scene.add(new THREE.HemisphereLight(0x6d82c0, 0x0a0b10, BLACK ? 0.9 : 0.7));
+{
+  const moon = new THREE.DirectionalLight(0xc4d2ff, BLACK ? 2.4 : 1.15);
+  moon.position.set(-30, 60, -20); moon.castShadow = true;
+  moon.shadow.mapSize.set(2048, 2048); moon.shadow.camera.left = -50; moon.shadow.camera.right = 50; moon.shadow.camera.top = 50; moon.shadow.camera.bottom = -50;
+  moon.shadow.camera.near = 10; moon.shadow.camera.far = 160; moon.shadow.bias = -0.0008;
+  scene.add(moon);
+}
+// lampy: stožár + hlava + bodové světlo
+const lampMat = new THREE.MeshStandardMaterial({ color: 0x1a1d24, roughness: .6, metalness: .6 });
+const lampHead = new THREE.MeshStandardMaterial({ color: 0xffe6c4, emissive: 0xffd9a8, emissiveIntensity: 3 });
+function lamp(x, z, h = 9){
+  const g = new THREE.Group();
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.18, h, 10), lampMat); pole.position.y = h/2; g.add(pole);
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.14, 0.14), lampMat); arm.position.set(0.9, h-0.1, 0); g.add(arm);
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.18, 0.45), lampHead); head.position.set(1.7, h-0.25, 0); g.add(head);
+  const light = new THREE.PointLight(0xffe2bf, 520, 50, 2); light.position.set(1.7, h-0.5, 0); g.add(light);
+  g.position.set(x, 0, z); scene.add(g); return g;
+}
+if (!BLACK){ lamp(-30, -26); lamp(2, -30); lamp(30, -26); lamp(-36, 2); lamp(36, 4); lamp(-14, 14).rotation.y = Math.PI; lamp(16, 14).rotation.y = Math.PI; }
+// plot / svodidlo na zadním okraji
+if (!BLACK) {
+  const fenceMat = new THREE.MeshStandardMaterial({ color: 0x2a2f3a, roughness: .7, metalness: .5 });
+  const rail = new THREE.Mesh(new THREE.BoxGeometry(160, 0.35, 0.12), fenceMat); rail.position.set(0, 0.75, -38); scene.add(rail);
+  const rail2 = rail.clone(); rail2.position.y = 0.45; scene.add(rail2);
+  for (let x=-80; x<=80; x+=4){ const p = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.0, 0.16), fenceMat); p.position.set(x, 0.5, -38); scene.add(p); }
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(160, 3.2), new THREE.MeshStandardMaterial({ color: 0x141821, roughness: .9, transparent: true, opacity: .75, side: THREE.DoubleSide }));
+  mesh.position.set(0, 2.4, -38.3); scene.add(mesh);
+  // vzdálené budovy/siluety
+  const bm = new THREE.MeshStandardMaterial({ color: 0x0b0e16, roughness: 1 });
+  const r = mulberry32(5);
+  for (let x=-120; x<120; x+=8+r()*10){ const hgt = 6+r()*22, wid = 6+r()*10; const b = new THREE.Mesh(new THREE.BoxGeometry(wid, hgt, 8), bm); b.position.set(x, hgt/2, -70-r()*30); scene.add(b);
+    for (let k=0;k<hgt*wid/30;k++){ if (r()<0.35){ const w = new THREE.Mesh(new THREE.PlaneGeometry(0.7,1.0), new THREE.MeshBasicMaterial({ color: r()<.6?0xf6cf8a:0xcfe1ff })); w.position.set(b.position.x-wid/2+0.6+r()*(wid-1.2), 1+r()*(hgt-2), b.position.z+4.01); scene.add(w); } } }
+}
+
+/* =====================================================================
+   TRAJEKTORIE – uzavřený Catmull-Rom spline přes náhodné body ve viditelné ploše
+   ===================================================================== */
+const rng = mulberry32(CONFIG.seed*7919 + 13);
+const WP = [];
+const modeCount = { cruise: 0, drift: 0 };
+const stopIdx = [];   // indexy bodů zastavení v WP
+{
+  // "želví" generátor: auto jede po krocích, v režimu cruise zatáčí jen mírně, v režimu drift udělá ostrou otočku;
+  // když by další bod opustil viditelnou plochu, stáčí se zpět ke středu (jen tak ostře, jak je nutné)
+  const A = CONFIG.area, RT = CONFIG.route;
+  const inside = (x, z) => { if (z < A.zFar || z > A.zNear || Math.abs(x) > A.xMax) return false; const px = toScene(x, z); return px.inFront && inMonitors(px, A.marginX); };
+  const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+  const adv = (p, h, d) => ({ x: p.x + Math.sin(h)*d, z: p.z + Math.cos(h)*d });
+  const center = { x: 0, z: (A.zNear + A.zFar)/2 };
+  const F = CONFIG.finale.enabled ? groundAt(CONFIG.finale.px.x, CONFIG.finale.px.y) : null;   // bod zastavení (čelem ke kameře = směr +Z)
+  const SUBS = F ? Math.max(1, CONFIG.finale.count) : 1, perSub = Math.max(8, Math.round(CONFIG.waypoints / SUBS));
+  let heading = F ? 0 : rng()*Math.PI*2;
+  for (let sub = 0; sub < SUBS; sub++){
+    let pos = F ? { x: F.x, z: F.z } : (sub === 0 ? { x: center.x, z: center.z } : WP[WP.length-1]);
+    if (F) heading = 0;
+    let mode = 'cruise', left = RT.cruise.segments[0] + Math.floor(rng()*(RT.cruise.segments[1]-RT.cruise.segments[0]+1));
+    const switchMode = () => { mode = mode === 'cruise' ? 'drift' : 'cruise'; const sg = RT[mode].segments; left = sg[0] + Math.floor(rng()*(sg[1]-sg[0]+1)); };
+    stopIdx.push(WP.length); WP.push(pos);
+    if (F){ pos = { x: pos.x, z: pos.z + 7 }; WP.push(pos); mode = 'drift'; left = 2; }   // po zastavení 7 m rovně a hned ostrá otočka ve smyku zpět do plochy
+    for (let i = 0; i < perSub; i++){
+      const R_ = RT[mode];
+      const step = R_.step[0] + rng()*(R_.step[1]-R_.step[0]);
+      let turn = mode === 'cruise' ? (rng()*2-1)*R_.turn[1]*DEG : (rng() < 0.5 ? -1 : 1)*(R_.turn[0] + rng()*(R_.turn[1]-R_.turn[0]))*DEG;
+      let h = heading + turn, cand = adv(pos, h, step), k = 0;
+      while (!inside(cand.x, cand.z) && k < 10){
+        const toC = Math.atan2(center.x - pos.x, center.z - pos.z), diff = wrap(toC - heading);
+        const lim = (R_.turn[1] + 12*k)*DEG; h = heading + Math.max(-lim, Math.min(lim, diff)); cand = adv(pos, h, step); k++;
+      }
+      WP.push(cand); modeCount[mode]++; pos = cand; heading = h;
+      if (--left <= 0) switchMode();
+    }
+    // návrat k bodu zastavení: nejdřív k bodu 22 m ZA ním, pak k němu, nakonec bod 8 m za ním → auto dojede rovně, čelem ke kameře
+    const goal = F || WP[0];
+    const targets = F ? [{ x: goal.x, z: goal.z - 56 }] : [goal];   // s finále: dojet k bodu 56 m za zastávkou, zbytek je přímka (poslední ostrý manévr proběhne dřív, než sjede kamera)
+    for (const T of targets){
+      const last = !F;
+      for (let j = 0; j < 30; j++){
+        const dx = T.x - pos.x, dz = T.z - pos.z, dist = Math.hypot(dx, dz);
+        if (dist < (last ? 16 : 6)) break;
+        const toS = Math.atan2(dx, dz), diff = wrap(toS - heading), lim = (dist > 20 ? 40 : 75)*DEG;   // blízko cíle smí zatočit ostřeji, aby kolem něj nekroužilo
+        const h = heading + Math.max(-lim, Math.min(lim, diff)); const step = Math.min(RT.cruise.step[1], Math.max(dist > 20 ? 9 : 6, dist*0.7));
+        pos = adv(pos, h, step); heading = h; WP.push(pos); modeCount.cruise++;
+      }
+    }
+    if (F){ for (const dz of [42, 28, 14]) WP.push({ x: goal.x, z: goal.z - dz }); }   // přímý dojezd po 14 m, pak bod zastavení
+  }
+}
+const N = WP.length;
+const P = i => WP[((i % N) + N) % N];
+function cr(i, u){ // Catmull-Rom (centripetal aproximace uniform) mezi P(i) a P(i+1)
+  const p0 = P(i-1), p1 = P(i), p2 = P(i+1), p3 = P(i+2), u2 = u*u, u3 = u2*u;
+  const f = (a,b,c,d) => 0.5*((2*b) + (-a+c)*u + (2*a-5*b+4*c-d)*u2 + (-a+3*b-3*c+d)*u3);
+  const df = (a,b,c,d) => 0.5*((-a+c) + 2*(2*a-5*b+4*c-d)*u + 3*(-a+3*b-3*c+d)*u2);
+  const ddf = (a,b,c,d) => 0.5*(2*(2*a-5*b+4*c-d) + 6*(-a+3*b-3*c+d)*u);
+  return { x: f(p0.x,p1.x,p2.x,p3.x), z: f(p0.z,p1.z,p2.z,p3.z), dx: df(p0.x,p1.x,p2.x,p3.x), dz: df(p0.z,p1.z,p2.z,p3.z), ddx: ddf(p0.x,p1.x,p2.x,p3.x), ddz: ddf(p0.z,p1.z,p2.z,p3.z) };
+}
+// tabulka délek oblouku
+const SAMPLES = 48, segLen = [], cum = [0], segTable = [];
+for (let i=0;i<N;i++){
+  let L = 0, prev = cr(i,0); const tab = [0];
+  for (let k=1;k<=SAMPLES;k++){ const p = cr(i,k/SAMPLES); L += Math.hypot(p.x-prev.x, p.z-prev.z); tab.push(L); prev = p; }
+  segLen.push(L); cum.push(cum[i]+L); segTable.push(tab);
+}
+const totalLen = cum[N];
+// časový profil: mezi zastávkami rozjezd (0→V na decelM), jízda, brzdění (V→0 na decelM), stání stopSec; bez finále konstantní rychlost
+const V = CONFIG.car.speed, FIN = CONFIG.finale.enabled && stopIdx.length > 0;
+const S = FIN ? stopIdx.map(i => cum[i]) : [0];           // vzdálenosti zastávek podél okruhu (S[0] = 0)
+const SEG = S.map((s0, k) => { const L = (k+1 < S.length ? S[k+1] : totalLen) - s0; const Dm = FIN ? Math.min(CONFIG.finale.decelM, L/4) : 0;
+  const tAcc = FIN ? 2*Dm/V : 0, tCr = (L - 2*Dm)/V, tStop = FIN ? CONFIG.finale.stopSec : 0; return { s0, L, Dm, tAcc, tCr, tStop, T: tAcc + tCr + tAcc + tStop }; });
+SEG.reduce((acc, g) => { g.t0 = acc; return acc + g.T; }, 0);
+const cycle = SEG.reduce((a, g) => a + g.T, 0);
+function motionAt(t){ // → { s, v, stop: čas od zastavení | null, toStop: čas do zastavení, sinceGo: čas od rozjezdu, braking }
+  const tau = ((t % cycle) + cycle) % cycle;
+  let g = SEG[SEG.length-1]; for (const gg of SEG){ if (tau < gg.t0 + gg.T){ g = gg; break; } }
+  const u = tau - g.t0, a = g.Dm > 0 ? V*V/(2*g.Dm) : 0, tStopStart = g.tAcc + g.tCr + g.tAcc;
+  const base = { stop: null, toStop: tStopStart - u, sinceGo: u, braking: false };
+  if (!FIN) return { ...base, s: g.s0 + V*u, v: V };
+  if (u < g.tAcc) return { ...base, s: g.s0 + 0.5*a*u*u, v: a*u };
+  if (u < g.tAcc + g.tCr) return { ...base, s: g.s0 + g.Dm + V*(u - g.tAcc), v: V };
+  if (u < tStopStart){ const w = u - g.tAcc - g.tCr; return { ...base, s: g.s0 + g.L - g.Dm + V*w - 0.5*a*w*w, v: V - a*w, braking: true }; }
+  return { ...base, s: g.s0 + g.L, v: 0, stop: u - tStopStart, braking: true };
+}
+function poseRaw(s){ // s = ujetá vzdálenost v metrech (mod totalLen)
+  s = ((s % totalLen) + totalLen) % totalLen;
+  let i = 0; while (i < N-1 && cum[i+1] <= s) i++;
+  const local = s - cum[i], tab = segTable[i];
+  let k = 0; while (k < SAMPLES-1 && tab[k+1] < local) k++;
+  const u = (k + (local - tab[k]) / Math.max(1e-6, tab[k+1]-tab[k])) / SAMPLES;
+  const p = cr(i, u);
+  const sp = Math.hypot(p.dx, p.dz);
+  const heading = Math.atan2(p.dx, p.dz);                       // úhel kolem Y (0 = +Z)
+  const kappa = (p.dx*p.ddz - p.dz*p.ddx) / Math.max(1e-6, sp*sp*sp); // křivost (znaménko = směr zatáčky)
+  return { x: p.x, z: p.z, heading, kappa };
+}
+function pose(t){
+  const m = motionAt(t), s = m.s;
+  const p = poseRaw(s);
+  let k = 0; for (let j=-4;j<=4;j++) k += poseRaw(s + j*0.9).kappa; k /= 9;   // vyhlazení křivosti
+  const v = m.v, maxD = CONFIG.car.maxDrift*DEG;
+  const latG = k * v*v / 9.81;                                              // boční zrychlení v g (se znaménkem)
+  const over = Math.max(0, Math.abs(latG) - CONFIG.car.gripG);              // jen část nad mezí přilnavosti vyvolá smyk
+  let drift = -Math.sign(latG) * Math.min(maxD, (CONFIG.car.driftGain*DEG) * over);
+  // příď modelu = +X; rotace o (heading − π/2) srovná +X se směrem jízdy (sin h, cos h)
+  return { x: p.x, z: p.z, yaw: p.heading - Math.PI/2 + drift, heading: p.heading, drift, s, kappa: k, stop: m.stop, braking: m.braking, v, toStop: m.toStop, sinceGo: m.sinceGo };
+}
+
+/* =====================================================================
+   AUTO – GLB model nebo zástupný model z kvádrů
+   ===================================================================== */
+const car = new THREE.Group(); scene.add(car);
+if (BLACK){ const key = new THREE.SpotLight(0xdfe6ff, 260, 40, 0.28, 0.9, 1.3); key.position.set(0, 16, 4); car.add(key); key.target = carBodyTargetHack(); }
+const carBody = new THREE.Group(); car.add(carBody);
+function carBodyTargetHack(){ const t = new THREE.Object3D(); t.position.set(0, 0, 0); car.add(t); return t; }
+let wheelsF = [], wheelsR = [], modelInfo = 'zástupný model (kvádry) – nahraj GLB do src/models/car.glb';
+function placeholderCar(){
+  const g = new THREE.Group();
+  const paint = new THREE.MeshStandardMaterial({ color: CONFIG.car.placeholderColor, roughness: .35, metalness: .4 });
+  const dark = new THREE.MeshStandardMaterial({ color: 0x0c0e12, roughness: .5, metalness: .2 });
+  const glass = new THREE.MeshStandardMaterial({ color: 0x0a1626, roughness: .1, metalness: .9 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(4.67, 0.62, 1.87), paint); body.position.y = 0.62; g.add(body);
+  const hood = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.22, 1.8), paint); hood.position.set(1.3, 0.98, 0); g.add(hood);
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(2.3, 0.48, 1.62), glass); cabin.position.set(-0.3, 1.13, 0); g.add(cabin);
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.06, 1.5), dark); roof.position.set(-0.35, 1.4, 0); g.add(roof);
+  const trunk = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.2, 1.8), paint); trunk.position.set(-1.75, 0.98, 0); g.add(trunk);
+  g.traverse(o => { if (o.isMesh){ o.castShadow = true; } });
+  // kola jako samostatné pivoty
+  const tire = new THREE.MeshStandardMaterial({ color: 0x0a0b0d, roughness: .9 });
+  const rim = new THREE.MeshStandardMaterial({ color: 0x2b2f36, roughness: .4, metalness: .8 });
+  for (const [x, z, front] of [[1.4, 0.82, true],[1.4,-0.82,true],[-1.41,0.82,false],[-1.41,-0.82,false]]){
+    const piv = new THREE.Group(); piv.position.set(x, CONFIG.car.wheelRadius, z);
+    const spin = new THREE.Group(); piv.add(spin);
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(CONFIG.car.wheelRadius, CONFIG.car.wheelRadius, 0.27, 24), tire); t.rotation.x = Math.PI/2; t.castShadow = true; spin.add(t);
+    const r = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.28, 12), rim); r.rotation.x = Math.PI/2; spin.add(r);
+    g.add(piv); (front ? wheelsF : wheelsR).push({ pivot: piv, spin, axis: 'z' });
+  }
+  return g;
+}
+let LIGHTS = null;
+function addLights(len, withPlanes){
+  // světlomety (SpotLight) + zadní záře; svítící plošky jen u zástupného auta (GLB model má vlastní světla)
+  const f = len/2 - 0.05, hw = 0.62, hy = 0.62;
+  for (const sgn of [-1, 1]){
+    const spot = new THREE.SpotLight(0xdfe9ff, 170, 45, 0.5, 0.7, 1.4); spot.position.set(f, hy, sgn*hw);
+    spot.target.position.set(f + 20, -1.2, sgn*hw*1.5); car.add(spot); car.add(spot.target);
+    if (withPlanes){
+      const drl = new THREE.Mesh(new THREE.PlaneGeometry(0.28, 0.12), new THREE.MeshBasicMaterial({ color: 0xffffff })); drl.position.set(f+0.01, hy, sgn*hw); drl.rotation.y = Math.PI/2; car.add(drl);
+      const tail = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.11), new THREE.MeshBasicMaterial({ color: 0xff2020 })); tail.position.set(-f-0.01, 0.78, sgn*hw*1.05); tail.rotation.y = -Math.PI/2; car.add(tail);
+    }
+  }
+  const tailGlow = new THREE.PointLight(0xff2a2a, 6, 3.2, 2); tailGlow.position.set(-f-0.6, 0.7, 0); car.add(tailGlow);   // krátký dosah, aby světlo neprosvítalo pod autem dopředu
+  const headGlow = new THREE.PointLight(0xdfe9ff, 6, 4, 2); headGlow.position.set(f+0.4, 0.6, 0); car.add(headGlow);
+  // záblesk dálkových: dvě zářivé plošky (sprite) před světlomety, normálně neviditelné
+  const flareMat = new THREE.SpriteMaterial({ map: smokeTexture(), color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+  const flares = [-1, 1].map(sgn => { const sp = new THREE.Sprite(flareMat); sp.scale.set(0.9, 0.9, 1); sp.position.set(f+0.15, hy, sgn*hw); car.add(sp); return sp; });
+  const haloMat = new THREE.SpriteMaterial({ map: smokeTexture(), color: 0xcfe0ff, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+  [-1, 1].forEach(sgn => { const sp = new THREE.Sprite(haloMat); sp.scale.set(3.2, 3.2, 1); sp.position.set(f+0.3, hy, sgn*hw); car.add(sp); });   // široká záře kolem světlometů
+  LIGHTS = { spots: car.children.filter(o => o.isSpotLight), tailGlow, headGlow, flareMat, haloMat, baseSpot: 170 };
+}
+function updateLights(p){
+  if (!LIGHTS) return;
+  const brake = p.braking ? 1 : 0;
+  LIGHTS.tailGlow.intensity = 6 + 22*brake;
+  let hi = 0;
+  if (p.stop !== null){ const u = p.stop; // dvě dlouhá bliknutí dálkovými 0,9 s po zastavení
+    if ((u > 0.9 && u < 1.25) || (u > 1.55 && u < 1.9)) hi = 1; }
+  screenFlash(hi);
+  LIGHTS.spots.forEach(sp => { sp.intensity = LIGHTS.baseSpot * (1 + 2.0*hi); });   // dálkové: silnější kužel na zemi
+  LIGHTS.headGlow.intensity = 6 + 6*hi;
+  LIGHTS.flareMat.opacity = 1.0*hi; LIGHTS.haloMat.opacity = 0.35*hi;                                                  // a zářivé "oči" světlometů
+}
+function size0(root){ const b = new THREE.Box3().setFromObject(root); const s = new THREE.Vector3(); b.getSize(s); return s; }
+function fitModel(root){
+  // zarovnat model: příď +X, střed (0,0), spodek kol na y=0, délka lengthM
+  let fw = String(CONFIG.car.forward).trim().toLowerCase(); if (!/^[+-]/.test(fw)) fw = '+' + fw;   // '+' se v URL mění na mezeru
+  const rotY = { '+x': 0, '-x': Math.PI, '+z': -Math.PI/2, '-z': Math.PI/2 }[fw] ?? 0;
+  const holder = new THREE.Group(); holder.add(root); root.rotation.y = rotY;
+  holder.updateMatrixWorld(true);
+  // odstranit plochou "stínovou" podložku, kterou Sketchfab exporty mívají (velká, skoro nulová výška) – kazí bounding box i scénu
+  { const rm = []; root.traverse(o => { if (o.isMesh){ const b = new THREE.Box3().setFromObject(o); const sz = new THREE.Vector3(); b.getSize(sz); const flat = sz.y < 0.02*Math.max(sz.x, sz.z); if (flat && Math.max(sz.x, sz.z) > 0.5*Math.max(size0(root).x, size0(root).z)) rm.push(o); } });
+    rm.forEach(o => o.parent.remove(o)); if (rm.length) modelInfo = `odstraněno ${rm.length} plochých podložek; `; else modelInfo = ''; }
+  holder.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(holder); const size = new THREE.Vector3(); box.getSize(size);
+  const sc = CONFIG.car.lengthM / Math.max(size.x, 1e-6); holder.scale.setScalar(sc);
+  holder.updateMatrixWorld(true);
+  const box2 = new THREE.Box3().setFromObject(holder); const c = new THREE.Vector3(); box2.getCenter(c);
+  holder.position.set(-c.x, -box2.min.y, -c.z);
+  holder.traverse(o => { if (o.isMesh){ o.castShadow = true; o.receiveShadow = false; if (o.material && o.material.map) o.material.map.anisotropy = 4; } });
+  // kola: geometricky – sítě s kruhovým půdorysem ~0,5–0,9 m u země, seskupené do 4 rohů (funguje i pro modely s názvy object.001)
+  const meshes = []; holder.updateMatrixWorld(true);
+  root.traverse(o => { if (o.isMesh){ const b = new THREE.Box3().setFromObject(o); const sz = new THREE.Vector3(), c = new THREE.Vector3(); b.getSize(sz); b.getCenter(c); meshes.push({ o, b, sz, c }); } });
+  const wheelLike = meshes.filter(m => m.sz.y > 0.45 && m.sz.y < 0.95 && Math.abs(m.sz.x - m.sz.y) < 0.12 && m.c.y < 0.6 && m.sz.z < 0.5);
+  const clusters = [];
+  for (const m of wheelLike){ let cl = clusters.find(c => Math.hypot(c.c.x - m.c.x, c.c.z - m.c.z) < 0.25); if (!cl){ cl = { c: m.c.clone(), items: [] }; clusters.push(cl); } cl.items.push(m); }
+  clusters.sort((a,b)=>b.items.length-a.items.length);
+  const four = clusters.slice(0,4);
+  if (four.length === 4){
+    const cx = four.reduce((a,w)=>a+w.c.x,0)/4;
+    let names = [];
+    for (const cl of four){
+      // pivot jako potomek holderu (osy = osy auta: +X příď, +Z náprava), ne původního uzlu modelu, který je otočený o rotY
+      const pivot = new THREE.Group(); pivot.position.copy(holder.worldToLocal(cl.c.clone())); holder.add(pivot);
+      const spin = new THREE.Group(); pivot.add(spin); holder.updateMatrixWorld(true);
+      for (const m of cl.items){ spin.attach(m.o); names.push(m.o.name); }   // attach zachová světovou polohu sítí
+      (cl.c.x > cx ? wheelsF : wheelsR).push({ pivot, spin, axis: 'z' });
+    }
+    modelInfo += `GLB model ${size.x.toFixed(2)}×${size.y.toFixed(2)}×${size.z.toFixed(2)} → ${CONFIG.car.lengthM} m, kola nalezena geometricky (4 skupiny, ${names.length} sítí)`;
+  } else modelInfo += `GLB model, kola nenalezena (${wheelLike.length} kandidátů v ${clusters.length} skupinách) – kola se netočí`;
+  // volitelné: rotace kolem pivotu ještě vyžaduje, aby pivot ležel ve středu kola v souřadnicích rodiče – zajištěno výše
+  return holder;
+}
+let ready = false;
+// zkusí postupně: CONFIG.car.model, models/car/scene.gltf (rozbalený Sketchfab export), models/car.gltf; jinak zástupné auto
+const candidates = [CONFIG.car.model, 'models/car/scene.gltf', 'models/car.gltf'].filter((v,i,a)=>a.indexOf(v)===i);
+let loadedFrom = '';
+function tryLoad(i){
+  if (i >= candidates.length){ carBody.add(placeholderCar()); addLights(4.67, true); ready = true;
+    showMsg('Model auta nenalezen (zkoušeno: ' + candidates.join(', ') + ') – zástupné auto z kvádrů.\nStáhni 3D model auta (glTF/GLB) do src/models/ (viz src/models/README.md).'); return; }
+  new GLTFLoader().load(candidates[i], g => { loadedFrom = candidates[i]; carBody.add(fitModel(g.scene)); addLights(CONFIG.car.lengthM, false); ready = true; showMsg(''); modelInfo += ' [' + loadedFrom + ']'; },
+    undefined, () => tryLoad(i+1));
+}
+tryLoad(0);
+
+/* =====================================================================
+   STOPY PNEUMATIK + KOUŘ (deterministicky z historie pózy)
+   ===================================================================== */
+const TRAIL_DT = 0.06;
+const trailN = Math.round(CONFIG.car.trailSec / TRAIL_DT);
+const rearOff = [{ x: -1.41, z: 0.82 }, { x: -1.41, z: -0.82 }];
+const skidGeo = new THREE.BufferGeometry();
+const skidPos = new Float32Array(trailN*2*2*3), skidA = new Float32Array(trailN*2*2);
+skidGeo.setAttribute('position', new THREE.BufferAttribute(skidPos, 3)); skidGeo.setAttribute('a', new THREE.BufferAttribute(skidA, 1));
+{ const idx = []; for (let w=0; w<2; w++){ const base = w*trailN*2; for (let i=0;i<trailN-1;i++){ const a = base+i*2; idx.push(a, a+1, a+2, a+1, a+3, a+2); } } skidGeo.setIndex(idx); }
+const skidMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+  vertexShader: 'attribute float a; varying float va; void main(){ va=a; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+  fragmentShader: BLACK ? 'varying float va; void main(){ gl_FragColor = vec4(0.03,0.03,0.035, va*0.9); }' : 'varying float va; void main(){ gl_FragColor = vec4(0.02,0.02,0.025, va); }' });
+const skid = new THREE.Mesh(skidGeo, skidMat); skid.frustumCulled = false; scene.add(skid);
+
+function smokeTexture(){ const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d'); const gr = g.createRadialGradient(64,64,4,64,64,64); gr.addColorStop(0,'rgba(255,255,255,0.55)'); gr.addColorStop(0.4,'rgba(255,255,255,0.25)'); gr.addColorStop(1,'rgba(255,255,255,0)'); g.fillStyle = gr; g.fillRect(0,0,128,128); return new THREE.CanvasTexture(c); }
+const SMOKE_DT = 0.05, SMOKE_LIFE = 3.2, smokeN = Math.round(SMOKE_LIFE/SMOKE_DT)*2;
+const smokeGeo = new THREE.BufferGeometry();
+const smokePos = new Float32Array(smokeN*3), smokeSize = new Float32Array(smokeN), smokeAlpha = new Float32Array(smokeN);
+smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3)); smokeGeo.setAttribute('size', new THREE.BufferAttribute(smokeSize, 1)); smokeGeo.setAttribute('alpha', new THREE.BufferAttribute(smokeAlpha, 1));
+const smokeMat = new THREE.ShaderMaterial({ transparent: true, depthWrite: false, uniforms: { map: { value: smokeTexture() }, fogColor: { value: scene.fog.color }, fogDensity: { value: scene.fog.density } },
+  vertexShader: 'attribute float size; attribute float alpha; varying float va; varying float fd; void main(){ va=alpha; vec4 mv = modelViewMatrix*vec4(position,1.0); fd = -mv.z; gl_PointSize = size * 900.0 / -mv.z; gl_Position = projectionMatrix*mv; }',
+  fragmentShader: 'uniform sampler2D map; uniform vec3 fogColor; uniform float fogDensity; varying float va; varying float fd; void main(){ vec4 c = texture2D(map, gl_PointCoord); float f = 1.0 - exp(-fogDensity*fogDensity*fd*fd); gl_FragColor = vec4(mix(vec3(0.62,0.66,0.74), fogColor, f), c.a*va); }' });
+const smoke = new THREE.Points(smokeGeo, smokeMat); smoke.frustumCulled = false; scene.add(smoke);
+const hash = (i) => { let x = Math.imul(i ^ 0x9E3779B9, 0x85EBCA6B); x ^= x >>> 13; x = Math.imul(x, 0xC2B2AE35); x ^= x >>> 16; return (x >>> 0) / 4294967296; };
+
+function wheelWorld(p, off){ const c = Math.cos(p.yaw), s = Math.sin(p.yaw); return { x: p.x + off.x*c + off.z*s, z: p.z - off.x*s + off.z*c }; }
+function updateTrails(t){
+  // stopy: ujetá historie kvantovaná na TRAIL_DT, aby byly stabilní v čase
+  const k0 = Math.floor(t / TRAIL_DT);
+  for (let w=0; w<2; w++){
+    for (let i=0;i<trailN;i++){
+      const tk = (k0 - (trailN-1) + i) * TRAIL_DT;
+      const p = pose(tk); const c = wheelWorld(p, rearOff[w]);
+      const slip = Math.min(1, Math.abs(p.drift) / (CONFIG.car.maxDrift*DEG));
+      const age = (t - tk) / CONFIG.car.trailSec;
+      const sl = Math.max(0, slip - 0.3) / 0.7; const alpha = sl*sl * (1 - age) * 0.9;
+      // šířka stopy kolmo na směr pohybu
+      const hx = Math.sin(p.heading), hz = Math.cos(p.heading), nx = hz*0.13, nz = -hx*0.13;
+      const vi = (w*trailN + i)*2;
+      skidPos.set([c.x+nx, 0.012, c.z+nz, c.x-nx, 0.012, c.z-nz], vi*3); skidA[vi] = alpha; skidA[vi+1] = alpha;
+    }
+  }
+  skidGeo.attributes.position.needsUpdate = true; skidGeo.attributes.a.needsUpdate = true;
+  // kouř: částice emitované každých SMOKE_DT z každého zadního kola, driftují stranou a nahoru
+  const j0 = Math.floor(t / SMOKE_DT), per = smokeN/2;
+  for (let w=0; w<2; w++) for (let i=0;i<per;i++){
+    const j = j0 - i, tj = j*SMOKE_DT, age = t - tj, n = w*per + i;
+    const p = pose(tj); const c = wheelWorld(p, rearOff[w]);
+    const slip = Math.min(1, Math.abs(p.drift) / (CONFIG.car.maxDrift*DEG));
+    const strength = Math.pow(Math.max(0, slip - 0.4) / 0.6, 1.5);
+    const r1 = hash(j*2+w), r2 = hash(j*7+w*3), r3 = hash(j*11+w*5);
+    const lat = Math.sign(p.drift||1) * (0.6 + age*1.6) * (0.6+r1*0.8);
+    const hx = Math.sin(p.heading), hz = Math.cos(p.heading);
+    smokePos[n*3] = c.x + hz*lat - hx*age*0.8 + (r2-0.5)*age*1.5; smokePos[n*3+1] = 0.3 + age*(0.9+r3*0.8); smokePos[n*3+2] = c.z - hx*lat - hz*age*0.8 + (r3-0.5)*age*1.5;
+    smokeSize[n] = (1.4 + age*3.2) * (0.7 + r2*0.6);
+    smokeAlpha[n] = strength * Math.pow(Math.max(0, 1 - age/SMOKE_LIFE), 1.5) * 0.32 * (0.4 + 0.6*r1) * Math.min(1, age*3);
+  }
+  smokeGeo.attributes.position.needsUpdate = true; smokeGeo.attributes.size.needsUpdate = true; smokeGeo.attributes.alpha.needsUpdate = true;
+}
+
+/* =====================================================================
+   POHLEDY + SMYČKA
+   ===================================================================== */
+let hud = null, msgEl = null, overlayScale = 1;
+function showMsg(s){ if (VIEW !== 'scene') return; if (!msgEl){ msgEl = document.createElement('div'); msgEl.id = 'msg'; document.body.appendChild(msgEl); } msgEl.textContent = s; msgEl.style.display = s ? '' : 'none'; }
+function setupView(){
+  const M = CONFIG.monitors;
+  if (VIEW === 'L' || VIEW === 'R' || VIEW === 'crop'){
+    const v = VIEW === 'crop' ? { x:num('vx',0), y:num('vy',0), w:num('vw',W), h:num('vh',H) } : M[VIEW];
+    renderer.setSize(v.w, v.h); camera.setViewOffset(W, H, v.x, v.y, v.w, v.h);
+  } else if (VIEW === 'full'){
+    renderer.setSize(W, H);
+  } else {
+    const fit = () => { const sc = Math.min(innerWidth/W, innerHeight/H); renderer.setSize(Math.round(W*sc), Math.round(H*sc)); renderer.domElement.style.left = ((innerWidth-W*sc)/2)+'px'; renderer.domElement.style.top = ((innerHeight-H*sc)/2)+'px';
+      const o = document.getElementById('overlay'); if (o){ o.style.transform = `translate(${(innerWidth-W*sc)/2}px,${(innerHeight-H*sc)/2}px) scale(${sc})`; } };
+    let o = `<svg id="overlay" xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <defs><mask id="dead"><rect width="${W}" height="${H}" fill="#fff"/>${Object.values(M).map(m=>`<rect x="${m.x}" y="${m.y}" width="${m.w}" height="${m.h}" fill="#000"/>`).join('')}</mask></defs>
+      <rect width="${W}" height="${H}" fill="#000" opacity=".78" mask="url(#dead)"/>`;
+    Object.entries(M).forEach(([k,m])=>{ o += `<rect x="${m.x+1.5}" y="${m.y+1.5}" width="${m.w-3}" height="${m.h-3}" fill="none" stroke="#4fd1c5" stroke-width="3" stroke-dasharray="18 12"/><text x="${m.x+24}" y="${m.y+m.h-24}" fill="#4fd1c5" font-size="34" font-family="Menlo,monospace">${k}: ${m.label} ${m.w}×${m.h} @ (${m.x},${m.y})</text>`; });
+    o += `</svg>`; document.body.insertAdjacentHTML('beforeend', o);
+    fit(); addEventListener('resize', fit);
+    hud = document.createElement('div'); hud.id = 'hud'; document.body.appendChild(hud);
+  }
+}
+setupView();
+
+const EPOCH = Date.UTC(2026,0,1);
+// kamera při finále: sjede z výchozího pohledu k autu (před příď, nízko) a zpět
+const CAM0 = { pos: camera.position.clone(), target: new THREE.Vector3(0,0,0), fov: CONFIG.camera.fovDeg };
+const STOPP = (CONFIG.finale.enabled) ? groundAt(CONFIG.finale.px.x, CONFIG.finale.px.y) : null;
+const CAM1 = (() => { if (!STOPP) return CAM0; const c = CONFIG.finale.closeup;
+  const hf = Math.atan(Math.tan(c.fov/2*DEG) * W/H), halfW = c.dist * Math.tan(hf);
+  const lat = (CONFIG.monitors.R ? (CONFIG.monitors.R.x + CONFIG.monitors.R.w/2 - W/2) / (W/2) : 0) * halfW;   // posun kamery, aby auto bylo ve středu ultrawidu
+  return { pos: new THREE.Vector3(STOPP.x - lat, c.height, STOPP.z + c.dist), target: new THREE.Vector3(STOPP.x - lat, 0.7, STOPP.z), fov: c.fov }; })();
+const smooth = x => { x = Math.max(0, Math.min(1, x)); return x*x*(3-2*x); };
+let flashEl = null;
+function updateCamera(p){
+  if (!STOPP) return 0;
+  const c = CONFIG.finale.closeup;
+  let w = 0;
+  if (p.stop !== null) w = 1;
+  else if (p.toStop > 0 && p.toStop < c.inSec) w = smooth(1 - p.toStop / c.inSec);
+  else if (p.sinceGo < c.outSec) w = smooth(1 - p.sinceGo / c.outSec);
+  camera.position.lerpVectors(CAM0.pos, CAM1.pos, w);
+  const tg = new THREE.Vector3().lerpVectors(CAM0.target, CAM1.target, w);
+  camera.lookAt(tg);
+  const fov = CAM0.fov + (CAM1.fov - CAM0.fov)*w; if (Math.abs(camera.fov - fov) > 1e-3){ camera.fov = fov; camera.updateProjectionMatrix(); }
+  return w;
+}
+function screenFlash(hi){
+  if (!CONFIG.finale.screenFlash) return;
+  if (!flashEl){ flashEl = document.createElement('div'); flashEl.style.cssText = 'position:fixed;inset:0;background:#eef3ff;pointer-events:none;opacity:0'; document.body.appendChild(flashEl); }
+  flashEl.style.opacity = (hi * CONFIG.finale.screenFlash).toFixed(3);
+}
+let camW = 0;   // 0 = základní pohled, 1 = detail při finále
+function draw(t){
+  const p = pose(t);
+  camW = updateCamera(p);
+  car.position.set(p.x, 0, p.z); car.rotation.set(0, p.yaw, 0);
+  carBody.rotation.set(0, 0, 0); carBody.rotation.x = -p.drift*0.12; carBody.rotation.z = 0.01*Math.sin(t*7); // náklon do driftu
+  const spin = -(p.s / CONFIG.car.wheelRadius);
+  const steer = -p.drift*0.9;
+  for (const w of wheelsF){ w.pivot.rotation.y = steer; w.spin.rotation.z = spin; }
+  const slip = Math.min(1, Math.abs(p.drift)/(CONFIG.car.maxDrift*DEG));
+  for (const w of wheelsR){ w.spin.rotation.z = spin*(1 + 0.8*slip); }   // protáčení zadních kol jen ve smyku
+  updateTrails(t);
+  updateLights(p);
+  renderer.render(scene, camera);
+  return p;
+}
+let frozenT = null;
+window.renderAt = function(t){ frozenT = t; const p = draw(t); return { x: p.x, z: p.z, yaw: p.yaw, drift: p.drift/DEG, ready, modelInfo, waypoints: N, loopM: Math.round(totalLen), loopS: Math.round(cycle), driftPct: Math.round(driftFrac*100), modeCount, px: toScene(p.x, p.z), stops: SEG.map(g => Math.round((g.t0 + g.tAcc + g.tCr + g.tAcc)*10)/10), stop: p.stop }; };
+// diagnostika: podíl okruhu ve smyku (|drift| > 8°)
+let driftFrac = 0; { let n = 0, d = 0; for (let tt = 0; tt < cycle; tt += 0.15){ n++; if (Math.abs(pose(tt).drift) > 8*DEG) d++; } driftFrac = d/n; }
+window.cycleInfo = { cycle, totalLen, waypoints: N, driftFrac, modeCount };
+window.isReady = () => ready;
+
+const frameMs = 1000 / CONFIG.fps; let lastFrame = 0, fpsCount = 0, fpsT = performance.now(), fpsShown = 0;
+function loop(now){
+  requestAnimationFrame(loop);
+  if (frozenT !== null || !ready) return;
+  const targetMs = camW > 0 ? 1000/60 : frameMs;          // během finále 60 fps, jinak podle CONFIG.fps
+  if (now - lastFrame < targetMs - 2) return; lastFrame = now;
+  const t = (Date.now() - EPOCH)/1000;
+  const p = draw(t);
+  if (hud){ fpsCount++; if (now-fpsT>1000){ fpsShown = fpsCount; fpsCount = 0; fpsT = now; }
+    hud.textContent = `t=${(t%cycle).toFixed(1)}s / okruh ${cycle.toFixed(0)}s (${totalLen.toFixed(0)} m, ${N} bodů, ${SEG.length} finále v čase ${SEG.map(g=>Math.round(g.t0+g.tAcc+g.tCr+g.tAcc)).join('/')} s)\npoz=(${p.x.toFixed(1)}, ${p.z.toFixed(1)}) m  drift=${(p.drift/DEG).toFixed(0)}°  rychlost=${CONFIG.car.speed} m/s\nfps=${fpsShown}  ${modelInfo}`; }
+}
+if (q.has('t')) { const wait = () => ready ? renderAt(num('t',0)) : setTimeout(wait, 50); wait(); }
+else if (q.has('freeze')) { frozenT = 0; }
+else requestAnimationFrame(loop);
+</script>
+</body>
+</html>

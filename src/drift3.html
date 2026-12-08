@@ -33,7 +33,8 @@ import { Reflector } from 'three/addons/objects/Reflector.js';
 const CONFIG = {
   scene: { w: 4520, h: 1920 },
   monitors: {
-    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrét' },
+    // příkladové rozložení (portrét vlevo + ultrawide vpravo); tapeta posílá skutečné rozložení ze systému v URL ?displays=…
+    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrait' },
     R: { x: 1080, y: 263, w: 3440, h: 1440, label: 'ultrawide' },
   },
   car: {
@@ -72,7 +73,7 @@ const CONFIG = {
   waypoints: 32,   // náhodné body celkem (rozdělí se mezi finále; k nim se přidá návrat k bodu zastavení) – okruh ≈ 3 min se 4 finále
   finale: {                    // několikrát za okruh: auto přijede ke kameře, zastaví čelem k divákovi, zabrzdí, 2× silně blikne dálkovými, rozjede se
     enabled: true, count: 4,   // počet finále v jednom okruhu
-    px: { x: 2800, y: 1000 },  // bod zastavení (px scény v základním pohledu; 2800 = střed ultrawidu)
+    px: null,                  // bod zastavení (px scény); null = střed hlavního displeje (hero), viz níže
     stopSec: 4.5, decelM: 12,
     closeup: { dist: 6.5, height: 1.0, fov: 26, inSec: 3.5, outSec: 1.6 }, // kamera sjede k autu: vzdálenost před přídí (m), výška (m), zorný úhel, doba nájezdu/odjezdu kamery
     screenFlash: 0,            // záblesk přes celou obrazovku (0 = vypnuto)
@@ -93,7 +94,23 @@ if (q.get('paint')) CONFIG.look.paint = q.get('paint'); CONFIG.look.bokeh = 0; C
 if (q.has('finale')) { CONFIG.finale.enabled = q.get('finale') !== '0'; if (parseInt(q.get('finale')) > 1) CONFIG.finale.count = parseInt(q.get('finale')); }
 const BLACK = CONFIG.background !== 'lot'; const WET = CONFIG.background === 'wet';
 if (q.get('model')) CONFIG.car.model = q.get('model'); if (q.get('forward')) CONFIG.car.forward = q.get('forward');
+/* ---------- rozložení displejů ----------
+   ?displays=x,y,w,h;x,y,w,h;…  obdélníky displejů v px (y dolů), posílá je driftwall ze systému; ručně přes URL nebo --displays
+   ?hero=N                       displej (od 1), na kterém auto ve finále zastaví; výchozí = displej s největší plochou */
+if (q.get('displays')) {
+  const list = q.get('displays').split(';').map(s => s.split(',').map(Number)).filter(a => a.length === 4 && a.every(isFinite) && a[2] > 0 && a[3] > 0);
+  if (list.length) {
+    const x0 = Math.min(...list.map(a => a[0])), y0 = Math.min(...list.map(a => a[1]));
+    CONFIG.monitors = {};
+    list.forEach((a, i) => { CONFIG.monitors[i+1] = { x: a[0]-x0, y: a[1]-y0, w: a[2], h: a[3], label: 'display' }; });
+    CONFIG.scene.w = Math.max(...list.map(a => a[0]+a[2])) - x0; CONFIG.scene.h = Math.max(...list.map(a => a[1]+a[3])) - y0;
+  }
+}
 if (q.has('sw') && q.has('sh')) { CONFIG.scene.w = num('sw', CONFIG.scene.w); CONFIG.scene.h = num('sh', CONFIG.scene.h); }
+const HERO = (() => { const ms = Object.values(CONFIG.monitors), i = parseInt(q.get('hero'));
+  return ms[i-1] || ms.reduce((a, b) => b.w*b.h > a.w*a.h ? b : a); })();
+if (!CONFIG.finale.px) CONFIG.finale.px = { x: HERO.x + HERO.w/2, y: HERO.y + Math.round(HERO.h*0.512) };
+const BADGES = q.get('badges') !== '0';   // badges=0 schová loga a znaky na modelu (materiál/textura s názvem logo|badge|emblem)
 const VIEW = q.get('view') || 'scene';
 const W = CONFIG.scene.w, H = CONFIG.scene.h, DEG = Math.PI/180;
 
@@ -404,7 +421,7 @@ const carBody = new THREE.Group(); car.add(carBody);
   const ao = new THREE.Mesh(new THREE.PlaneGeometry(5.4, 2.6), new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
   ao.rotation.x = -Math.PI/2; ao.position.y = 0.012; ao.renderOrder = 2; car.add(ao); }
 function carBodyTargetHack(){ const t = new THREE.Object3D(); t.position.set(0, 0, 0); car.add(t); return t; }
-let wheelsF = [], wheelsR = [], modelInfo = 'zástupný model (kvádry) – nahraj GLB do src/models/car.glb';
+let wheelsF = [], wheelsR = [], modelInfo = 'placeholder car (boxes), put a GLB into src/models/car.glb';
 function placeholderCar(){
   const g = new THREE.Group();
   const paint = new THREE.MeshStandardMaterial({ color: CONFIG.car.placeholderColor, roughness: .35, metalness: .4 });
@@ -490,6 +507,7 @@ function fitModel(root){
   const light = ((paintColor>>16&255)+(paintColor>>8&255)+(paintColor&255))/3 > 110;   // světlé laky: méně kovové, aby nezčernaly odrazem tmavé oblohy
   const paintMat = new THREE.MeshPhysicalMaterial({ color: paintColor, metalness: light ? 0.35 : 0.75, roughness: light ? 0.38 : 0.32, clearcoat: 1.0, clearcoatRoughness: 0.12, envMapIntensity: 1.1 });
   const seen = new Set();
+  if (!BADGES) root.traverse(o => { if (o.isMesh && [].concat(o.material).some(m => /logo|badge|emblem/i.test(m.name + ' ' + (m.map ? m.map.name : '')))) o.visible = false; });
   holder.traverse(o => { if (o.isMesh){ o.castShadow = true; o.receiveShadow = false;
     const mats = Array.isArray(o.material) ? o.material : [o.material];
     mats.forEach((m, i) => { if (!m) return; if (m.map) m.map.anisotropy = 4;
@@ -528,7 +546,7 @@ const candidates = [CONFIG.car.model, 'models/car/scene.gltf', 'models/car.gltf'
 let loadedFrom = '';
 function tryLoad(i){
   if (i >= candidates.length){ carBody.add(placeholderCar()); addLights(4.67, true); ready = true;
-    showMsg('Model auta nenalezen (zkoušeno: ' + candidates.join(', ') + ') – zástupné auto z kvádrů.\nStáhni 3D model auta (glTF/GLB) do src/models/ (viz src/models/README.md).'); return; }
+    showMsg('No car model found (tried: ' + candidates.join(', ') + '), using a placeholder car.\nPut a glTF/GLB car into src/models/, see src/models/README.md.'); return; }
   new GLTFLoader().load(candidates[i], g => { loadedFrom = candidates[i]; carBody.add(fitModel(g.scene)); addLights(CONFIG.car.lengthM, false); ready = true; showMsg(''); modelInfo += ' [' + loadedFrom + ']'; },
     undefined, () => tryLoad(i+1));
 }
@@ -623,7 +641,7 @@ function setupComposer(w, h){
 function showMsg(s){ if (VIEW !== 'scene') return; if (!msgEl){ msgEl = document.createElement('div'); msgEl.id = 'msg'; document.body.appendChild(msgEl); } msgEl.textContent = s; msgEl.style.display = s ? '' : 'none'; }
 function setupView(){
   const M = CONFIG.monitors;
-  if (VIEW === 'L' || VIEW === 'R' || VIEW === 'crop'){
+  if (VIEW === 'crop' || M[VIEW]){
     const v = VIEW === 'crop' ? { x:num('vx',0), y:num('vy',0), w:num('vw',W), h:num('vh',H) } : M[VIEW];
     setupComposer(v.w, v.h); camera.setViewOffset(W, H, v.x, v.y, v.w, v.h);
   } else if (VIEW === 'full'){
@@ -637,7 +655,7 @@ function setupView(){
     Object.entries(M).forEach(([k,m])=>{ o += `<rect x="${m.x+1.5}" y="${m.y+1.5}" width="${m.w-3}" height="${m.h-3}" fill="none" stroke="#4fd1c5" stroke-width="3" stroke-dasharray="18 12"/><text x="${m.x+24}" y="${m.y+m.h-24}" fill="#4fd1c5" font-size="34" font-family="Menlo,monospace">${k}: ${m.label} ${m.w}×${m.h} @ (${m.x},${m.y})</text>`; });
     o += `</svg>`; document.body.insertAdjacentHTML('beforeend', o);
     fit(); addEventListener('resize', fit);
-    hud = document.createElement('div'); hud.id = 'hud'; document.body.appendChild(hud);
+    if (q.get('hud') !== '0') { hud = document.createElement('div'); hud.id = 'hud'; document.body.appendChild(hud); }   // hud=0 skryje HUD (demo)
   }
 }
 setupView();
@@ -654,7 +672,7 @@ const CAM0 = { pos: camera.position.clone(), target: new THREE.Vector3(0,0,0), f
 const STOPP = (CONFIG.finale.enabled) ? groundAt(CONFIG.finale.px.x, CONFIG.finale.px.y) : null;
 const CAM1 = (() => { if (!STOPP) return CAM0; const c = CONFIG.finale.closeup;
   const hf = Math.atan(Math.tan(c.fov/2*DEG) * W/H), halfW = c.dist * Math.tan(hf);
-  const lat = (CONFIG.monitors.R ? (CONFIG.monitors.R.x + CONFIG.monitors.R.w/2 - W/2) / (W/2) : 0) * halfW;   // posun kamery, aby auto bylo ve středu ultrawidu
+  const lat = ((HERO.x + HERO.w/2 - W/2) / (W/2)) * halfW;   // posun kamery, aby auto bylo ve středu hlavního displeje
   return { pos: new THREE.Vector3(STOPP.x - lat, c.height, STOPP.z + c.dist), target: new THREE.Vector3(STOPP.x - lat, 0.7, STOPP.z), fov: c.fov }; })();
 const smooth = x => { x = Math.max(0, Math.min(1, x)); return x*x*(3-2*x); };
 let flashEl = null;

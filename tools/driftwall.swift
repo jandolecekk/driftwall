@@ -2,12 +2,16 @@
 // Použití:
 //   driftwall                       spustí tapetu (okna na úrovni plochy na všech EXTERNÍCH displejích)
 //   driftwall --include-builtin     zahrne i vestavěný displej
-//   driftwall snapshot --t 6.5 --out frame.png [--view full|scene|L|R] [--w 4520 --h 1920]
-//   driftwall render --out scene.mov [--fps 30] [--seconds N] [--w 4520 --h 1920] [--codec hevc|h264]
+//   driftwall layout              vypíše rozložení displejů jako řetězec pro --displays
+//   driftwall snapshot --t 6.5 --out frame.png [--view full|scene|crop] [--displays system|"x,y,w,h;…"] [--w W --h H]
+//   driftwall render --out scene.mov [--fps 30] [--seconds N] [--displays …] [--w W --h H] [--codec hevc|h264] [--gif]
+//   --hero N   displej (od 1), na kterém auto ve finále zastaví (výchozí = největší)
 //   Společné: --scene <cesta k scene.html>  a libovolné parametry scény: --len 1300 --speed 480 --ground 1420 --pause 5 --color white
 import Cocoa
 import WebKit
 import AVFoundation
+import ImageIO
+import UniformTypeIdentifiers
 
 func arg(_ n: String) -> String? { let a = CommandLine.arguments; if let i = a.firstIndex(of: n), i + 1 < a.count { return a[i+1] }; return nil }
 func flag(_ n: String) -> Bool { CommandLine.arguments.contains(n) }
@@ -59,6 +63,23 @@ final class DesktopWindow: NSWindow {
 }
 let desktopLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)))
 
+// rozložení displejů: CG souřadnice (y dolů) posunuté tak, aby levý horní roh sjednocení byl (0,0); číslováno zleva
+func layoutScreens() -> [NSScreen] {
+  let s = NSScreen.screens.filter { flag("--include-builtin") || CGDisplayIsBuiltin($0.displayID) == 0 }
+  return s.isEmpty ? NSScreen.screens : s
+}
+func layoutString(_ rects: [CGRect]) -> String {
+  let minX = rects.map { $0.minX }.min() ?? 0, minY = rects.map { $0.minY }.min() ?? 0
+  return rects.sorted { ($0.minX, $0.minY) < ($1.minX, $1.minY) }.map { "\(Int($0.minX-minX)),\(Int($0.minY-minY)),\(Int($0.width)),\(Int($0.height))" }.joined(separator: ";")
+}
+func layoutSize(_ str: String) -> (Int, Int)? {
+  let r = str.split(separator: ";").map { $0.split(separator: ",").compactMap { Double($0) } }.filter { $0.count == 4 }
+  guard !r.isEmpty else { return nil }
+  let x0 = r.map { $0[0] }.min()!, y0 = r.map { $0[1] }.min()!
+  return (Int(r.map { $0[0]+$0[2] }.max()! - x0), Int(r.map { $0[1]+$0[3] }.max()! - y0))
+}
+if extra["displays"] == "system" { extra["displays"] = layoutString(layoutScreens().map { CGDisplayBounds($0.displayID) }) }
+
 // ---------------------------------------------------------------- tapeta
 final class Wallpaper: NSObject, NSApplicationDelegate {
   var wins: [NSWindow] = []
@@ -68,14 +89,15 @@ final class Wallpaper: NSObject, NSApplicationDelegate {
   }
   func rebuild() {
     wins.forEach { $0.orderOut(nil) }; wins.removeAll()
-    var screens = NSScreen.screens.filter { flag("--include-builtin") || CGDisplayIsBuiltin($0.displayID) == 0 }
-    if screens.isEmpty { screens = NSScreen.screens }
+    let screens = layoutScreens()
     let b = screens.map { CGDisplayBounds($0.displayID) }        // CG souřadnice, y dolů
+    let displays = layoutString(b)                                // všechna okna dostanou stejné rozložení → stejná trasa
     let minX = b.map { $0.minX }.min()!, minY = b.map { $0.minY }.min()!
     let maxX = b.map { $0.maxX }.max()!, maxY = b.map { $0.maxY }.max()!
-    log("scéna (sjednocení vybraných displejů): \(Int(maxX-minX))×\(Int(maxY-minY)) px")
+    log("scéna (sjednocení vybraných displejů): \(Int(maxX-minX))×\(Int(maxY-minY)) px, displays=\(displays)")
     for (s, r) in zip(screens, b) {
       var p = extra
+      p["displays"] = displays
       p["view"] = "crop"; p["vx"] = "\(Int(r.minX-minX))"; p["vy"] = "\(Int(r.minY-minY))"
       p["vw"] = "\(Int(r.width))"; p["vh"] = "\(Int(r.height))"; p["sw"] = "\(Int(maxX-minX))"; p["sh"] = "\(Int(maxY-minY))"
       let w = DesktopWindow(contentRect: s.frame, styleMask: .borderless, backing: .buffered, defer: false, screen: s)
@@ -96,8 +118,9 @@ final class Wallpaper: NSObject, NSApplicationDelegate {
 
 // ---------------------------------------------------------------- offscreen render
 final class Renderer: NSObject, WKNavigationDelegate {
-  let w: Int = Int(arg("--w") ?? "4520")!
-  let h: Int = Int(arg("--h") ?? "1920")!
+  // výchozí velikost = sjednocení displejů z --displays, jinak příkladové rozložení stránky (4520×1920)
+  let w: Int = Int(arg("--w") ?? "") ?? layoutSize(extra["displays"] ?? "")?.0 ?? 4520
+  let h: Int = Int(arg("--h") ?? "") ?? layoutSize(extra["displays"] ?? "")?.1 ?? 1920
   let fps = Int(arg("--fps") ?? "30")!
   let t0 = Double(arg("--t") ?? "0")!
   let out = URL(fileURLWithPath: arg("--out") ?? "out.mov")
@@ -105,6 +128,10 @@ final class Renderer: NSObject, WKNavigationDelegate {
   var total = 1, frame = 0
   var win: NSWindow!, wv: WKWebView!
   var writer: AVAssetWriter!, input: AVAssetWriterInput!, adaptor: AVAssetWriterInputPixelBufferAdaptor!
+  // --gif (nebo --out *.gif): animovaný GIF zmenšený na --gifw px (výchozí 960), vhodný do README
+  lazy var gif: Bool = flag("--gif") || out.pathExtension.lowercased() == "gif"
+  let gifW = Int(arg("--gifw") ?? "960")!
+  var gifDest: CGImageDestination!
   init(png: Bool) { pngOnly = png; super.init() }
   func start() {
     win = DesktopWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: .borderless, backing: .buffered, defer: false)
@@ -136,10 +163,23 @@ final class Renderer: NSObject, WKNavigationDelegate {
       if self.pngOnly { self.total = 1 } else {
         self.total = Int((cyc * Double(self.fps)).rounded())
         log("render \(self.total) snímků @ \(self.fps) fps = \(cyc) s, \(self.w)×\(self.h)")
-        self.setupWriter()
+        if self.gif { self.setupGif() } else { self.setupWriter() }
       }
       self.next()
     }
+  }
+  func setupGif() {
+    try? FileManager.default.removeItem(at: out)
+    gifDest = CGImageDestinationCreateWithURL(out as CFURL, UTType.gif.identifier as CFString, total, nil)!
+    CGImageDestinationSetProperties(gifDest, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
+  }
+  func appendGif(_ cg: CGImage) {
+    let gw = gifW, gh = Int((Double(h) * Double(gifW) / Double(w)).rounded())
+    let ctx = CGContext(data: nil, width: gw, height: gh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+    CGImageDestinationAddImage(gifDest, ctx.makeImage()!, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1.0 / Double(fps)]] as CFDictionary)
   }
   func setupWriter() {
     try? FileManager.default.removeItem(at: out)
@@ -170,7 +210,7 @@ final class Renderer: NSObject, WKNavigationDelegate {
           try! rep.representation(using: .png, properties: [:])!.write(to: self.out)
           log("PNG \(cg.width)×\(cg.height) → \(self.out.path)"); exit(0)
         }
-        self.append(cg)
+        if self.gif { self.appendGif(cg) } else { self.append(cg) }
         self.frame += 1
         if self.frame % 30 == 0 { log("  \(self.frame)/\(self.total)") }
         self.next()
@@ -190,6 +230,7 @@ final class Renderer: NSObject, WKNavigationDelegate {
     adaptor.append(buf, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
   }
   func finish() {
+    if gif { let ok = CGImageDestinationFinalize(gifDest); log("hotovo: \(out.path) (\(ok ? "OK" : "chyba"))"); exit(ok ? 0 : 1) }
     input.markAsFinished()
     writer.finishWriting { log("hotovo: \(self.out.path) (\(self.writer.status.rawValue == 2 ? "OK" : "chyba \(String(describing: self.writer.error))"))"); exit(0) }
   }
@@ -198,6 +239,12 @@ final class Renderer: NSObject, WKNavigationDelegate {
 // ---------------------------------------------------------------- main
 let app = NSApplication.shared
 let mode = CommandLine.arguments.dropFirst().first ?? ""
+if mode == "layout" {
+  let screens = layoutScreens()
+  for s in screens { let r = CGDisplayBounds(s.displayID); log("  \(s.localizedName): \(Int(r.width))×\(Int(r.height)) @ (\(Int(r.minX)),\(Int(r.minY)))") }
+  print(layoutString(screens.map { CGDisplayBounds($0.displayID) }))
+  exit(0)
+}
 if mode == "snapshot" || mode == "render" {
   app.setActivationPolicy(.prohibited)
   let r = Renderer(png: mode == "snapshot")

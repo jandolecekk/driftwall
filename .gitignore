@@ -1,0 +1,10 @@
+# build output and renders
+tools/driftwall
+out/
+*.log
+# third-party car models are not redistributed (see src/models/README.md)
+src/models/*
+!src/models/README.md
+# local notes
+CLAUDE.local.md
+.DS_Store

@@ -1,17 +1,30 @@
-# Model auta
+# Car model (bring your own)
 
-Sem patří 3D model auta ve formátu glTF/GLB. Stránka `drift.html` zkouší postupně:
+No car model ships with this repository. Without one, the scenes use a placeholder car built from boxes, which is enough to see the routes, drifts and the finale.
 
-1. `models/car.glb`
-2. `models/car/scene.gltf` (rozbalený export ze Sketchfabu: `scene.gltf` + `scene.bin` + složka `textures/`)
+The pages try, in this order:
+
+1. `models/car.glb` (or whatever `model=` / `--model` points to)
+2. `models/car/scene.gltf` (an unzipped Sketchfab glTF export: `scene.gltf` + `scene.bin` + `textures/`)
 3. `models/car.gltf`
 
-Když nic nenajde, použije zástupné auto z kvádrů.
+Everything in this folder except this README is git-ignored.
 
-## Stažení ze Sketchfabu (zdarma, vyžaduje účet)
-1. Otevři libovolný model auta s licencí, která to dovoluje (např. CC BY), a klikni **Download 3D Model → glTF**.
-2. Rozbal ZIP a přejmenuj složku na `car`, takže existuje `src/models/car/scene.gltf`.
-3. Spusť `./preview.sh`. Když auto míří špatným směrem, přidej `forward=-z` (nebo `+z`, `-x`) do URL, resp. `--forward -z` do `./start.sh`.
-4. Zkontroluj licenci modelu (většinou CC BY – pro osobní tapetu stačí).
+## Getting a model
 
-Kola se točí, pokud mají uzly v modelu v názvu `wheel`, `tire`, `tyre` nebo `rim` (HUD v náhledu vypíše, zda byla nalezena).
+Any glTF/GLB car works. Use one whose license allows your use and credit the author.
+
+The demo images use [“Bmw M4 F82”](https://sketchfab.com/3d-models/bmw-m4-f82-5d392c37794441d19c65fb1a5acbb19e) by [3D Cars Studio](https://sketchfab.com/3DC_STUDIO) (CC BY 4.0). To use the same one:
+
+1. Sign in to Sketchfab, open the model and choose **Download 3D Model → GLB** (or glTF).
+2. Save the `.glb` as `src/models/car.glb` (for glTF, unzip into `src/models/car/`).
+3. Run `./preview.sh`. The HUD in the top-left corner reports whether the model and its wheels were found.
+
+## Tuning
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `forward` | `-z` | where the nose points in the model's own coordinates: `+x`, `-x`, `+z`, `-z` |
+| `badges` | `1` | `0` hides meshes whose material or texture name contains `logo`, `badge` or `emblem` |
+
+The model is rescaled to 4.67 m (`CONFIG.car.lengthM`). Flat "shadow plane" meshes that many exports include are removed. Wheels are found geometrically (four clusters of round meshes at the corners), so they spin and steer without any naming convention. If the HUD says the wheels were not found, the car still drives; only the wheels stay still.

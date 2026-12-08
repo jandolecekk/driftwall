@@ -30,7 +30,8 @@
 const CONFIG = {
   scene: { w: 4520, h: 1920 },
   monitors: {
-    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrét' },
+    // příkladové rozložení; tapeta posílá skutečné rozložení ze systému v URL ?displays=…
+    L: { x: 0,    y: 0,   w: 1080, h: 1920, label: 'portrait' },
     R: { x: 1080, y: 263, w: 3440, h: 1440, label: 'ultrawide' },
   },
   car: {
@@ -56,6 +57,19 @@ CONFIG.car.pauseSec = num('pause', CONFIG.car.pauseSec);
 CONFIG.car.bob      = num('bob', CONFIG.car.bob);
 CONFIG.fps          = num('fps', CONFIG.fps);
 if (q.get('color')) CONFIG.car.color = q.get('color');
+// rozložení displejů ?displays=x,y,w,h;… (viz drift.html); svislé rozměry silnice a auta se přeškálují na výšku scény
+if (q.get('displays')) {
+  const list = q.get('displays').split(';').map(s => s.split(',').map(Number)).filter(a => a.length === 4 && a.every(isFinite) && a[2] > 0 && a[3] > 0);
+  if (list.length) {
+    const x0 = Math.min(...list.map(a => a[0])), y0 = Math.min(...list.map(a => a[1]));
+    CONFIG.monitors = {};
+    list.forEach((a, i) => { CONFIG.monitors[i+1] = { x: a[0]-x0, y: a[1]-y0, w: a[2], h: a[3], label: 'display' }; });
+    CONFIG.scene.w = Math.max(...list.map(a => a[0]+a[2])) - x0; CONFIG.scene.h = Math.max(...list.map(a => a[1]+a[3])) - y0;
+    const k = CONFIG.scene.h / 1920;
+    for (const key of ['lengthPx', 'speed', 'groundY']) CONFIG.car[key] *= k;
+    for (const key of Object.keys(CONFIG.road)) CONFIG.road[key] *= k;
+  }
+}
 if (q.has('sw') && q.has('sh')) { CONFIG.scene.w = num('sw', CONFIG.scene.w); CONFIG.scene.h = num('sh', CONFIG.scene.h); }
 const VIEW = q.get('view') || 'scene';   // scene | L | R | crop | full
 const FREEZE = q.has('freeze') || q.has('t');
@@ -282,7 +296,7 @@ function draw(t){
 let hud = null;
 function setupView(){
   const M = CONFIG.monitors;
-  if (VIEW === 'L' || VIEW === 'R' || VIEW === 'crop'){
+  if (VIEW === 'crop' || M[VIEW]){
     const v = VIEW === 'crop' ? { x:num('vx',0), y:num('vy',0), w:num('vw',W), h:num('vh',H) } : M[VIEW];
     document.body.style.width = v.w+'px'; document.body.style.height = v.h+'px';
     stage.style.transform = `translate(${-v.x}px, ${-v.y}px)`;
